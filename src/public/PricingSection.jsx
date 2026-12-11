@@ -7,9 +7,23 @@ export default function PricingSection({ t, locale }) {
   const [billing, setBilling] = useState('monthly')
   const [selectedCategory, setSelectedCategory] = useState(null)
   const [slideDirection, setSlideDirection] = useState('next')
-  const { plans, categories, currency, priceState, loadPlans } = usePricingPlans()
+  const { plans, categories, currency, priceState, loadPlans } = usePricingPlans(locale === 'en' ? 'USD' : null)
 
   const category = categories.some((item) => item.id === selectedCategory) ? selectedCategory : categories[0]?.id ?? null
+
+  const renderPriceValue = (value) => {
+    if (currency === 'IDR') return value
+    const match = String(value).match(/^(.*)([.,])(\d+)$/)
+    if (!match) return value
+    return (
+      <>
+        {match[1]}
+        {match[2]}
+        <span className="plan-price-decimals">{match[3]}</span>
+      </>
+    )
+  }
+
   const selectCategory = (id) => {
     const from = categories.findIndex((item) => item.id === category)
     const to = categories.findIndex((item) => item.id === id)
@@ -80,7 +94,11 @@ export default function PricingSection({ t, locale }) {
                 locale,
               )
               const mainPrice = formatPriceParts(
-                isYearly ? Math.round(plan.annual_price / 12) : plan.monthly_price,
+                isYearly
+                  ? currency === 'IDR'
+                    ? Math.round(plan.annual_price / 12)
+                    : plan.annual_price / 12
+                  : plan.monthly_price,
                 currency,
                 locale,
               )
@@ -90,7 +108,11 @@ export default function PricingSection({ t, locale }) {
                   className={`plan-card plan-tone-${index % 3} ${plan.featured ? 'plan-card-featured' : ''}`}
                   key={plan.id}
                 >
-                  {plan.featured && <span className="plan-ribbon">{t.popular}</span>}
+                  {plan.recommended ? (
+                    <span className="plan-ribbon">{t.recommended}</span>
+                  ) : plan.featured ? (
+                    <span className="plan-ribbon">{t.popular}</span>
+                  ) : null}
                   <div className="flex items-start justify-between">
                     <span className="plan-name">{localizedPlan.name}</span>
                     {plan.storage && <span className="plan-storage">{plan.storage}</span>}
@@ -101,7 +123,7 @@ export default function PricingSection({ t, locale }) {
                   <div className="mt-5 flex flex-wrap items-baseline gap-x-1.5">
                     <span className="plan-price">
                       <span className="plan-price-text">{mainPrice.currency}</span>
-                      <span className="plan-price-value">{mainPrice.value}</span>
+                      <span className="plan-price-value">{renderPriceValue(mainPrice.value)}</span>
                       {mainPrice.unit && <span className="plan-price-text">{mainPrice.unit}</span>}
                     </span>
                     <span className="plan-per text-xs">{t.perMonth}</span>

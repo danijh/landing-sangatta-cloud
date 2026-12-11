@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 
-export function usePricingPlans() {
+export function usePricingPlans(displayCurrency = null) {
   const [plans, setPlans] = useState([])
   const [categories, setCategories] = useState([])
   const [currency, setCurrency] = useState('IDR')
@@ -9,7 +9,8 @@ export function usePricingPlans() {
   const loadPlans = useCallback(async () => {
     setPriceState('loading')
     try {
-      const response = await fetch('/api/pricing.php')
+      const query = displayCurrency ? `?currency=${encodeURIComponent(displayCurrency)}` : ''
+      const response = await fetch(`/api/pricing.php${query}`)
       if (!response.ok) {
         throw new Error(`Pricing API returned ${response.status}`)
       }
@@ -27,7 +28,7 @@ export function usePricingPlans() {
       console.error('Unable to load pricing plans:', error)
       setPriceState('error')
     }
-  }, [])
+  }, [displayCurrency])
 
   useEffect(() => {
     loadPlans()

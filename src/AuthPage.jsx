@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -137,6 +137,21 @@ function AuthPage({ mode = 'login' }) {
     }
   }, [])
 
+  const isRedirectingRef = useRef(isRedirecting)
+  useEffect(() => {
+    isRedirectingRef.current = isRedirecting
+  }, [isRedirecting])
+
+  useEffect(() => {
+    const onPageShow = (event) => {
+      if (event.persisted && isRedirectingRef.current) {
+        window.location.reload()
+      }
+    }
+    window.addEventListener('pageshow', onPageShow)
+    return () => window.removeEventListener('pageshow', onPageShow)
+  }, [])
+
   useEffect(() => {
     const controller = new AbortController()
 
@@ -153,9 +168,11 @@ function AuthPage({ mode = 'login' }) {
           setNoticeType('success')
           setNotice('Login dengan Google berhasil. Klik "Selesaikan login dengan Google" untuk masuk dashboard.')
         }
-        if (mode === 'login' && result.authenticated === true && wantsStorage()) {
+        if (result.authenticated === true) {
           setIsRedirecting(true)
-          await openStorageArea(result.csrfToken)
+          if (wantsStorage()) {
+            await openStorageArea(result.csrfToken)
+          }
         }
       })
       .catch((error) => {

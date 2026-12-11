@@ -1336,20 +1336,37 @@ function currentFossClientId(): int
     return is_scalar($id) ? (int) $id : 0;
 }
 
-function nextcloudConfig(): array
+function filebrowserConfig(): array
 {
     static $config = null;
     if ($config === null) {
-        $file = dirname(__DIR__, 2) . '/storage/nextcloud.php';
-        $config = is_file($file) ? (array) include $file : [];
-        $config += [
-            'url' => 'https://nextcloud.local',
-            'admin_user' => 'admin',
-            'admin_app_password' => '',
-            'verify_tls' => true,
-            'product_groups' => [],
+        $file = dirname(__DIR__, 2) . '/storage/filebrowser.php';
+        $fileConfig = is_file($file) ? (array) include $file : [];
+        $config = $fileConfig + [
+            'url' => '',
+            'jwt_secret' => '',
+            'jwt_ttl' => 600,
+            'source' => '/juicefs',
+            'source_paths' => [],
             'products' => [],
         ];
+        foreach ([
+            'url' => 'FILEBROWSER_URL',
+            'jwt_secret' => 'FILEBROWSER_JWT_SECRET',
+            'source' => 'FILEBROWSER_SOURCE',
+        ] as $key => $env) {
+            $value = trim((string) getenv($env));
+            if ($value !== '') {
+                $config[$key] = $value;
+            }
+        }
+        $jwtTtl = trim((string) getenv('FILEBROWSER_JWT_TTL'));
+        if ($jwtTtl !== '' && ctype_digit($jwtTtl)) {
+            $config['jwt_ttl'] = (int) $jwtTtl;
+        }
+        if (!is_int($config['jwt_ttl']) || $config['jwt_ttl'] < 60) {
+            $config['jwt_ttl'] = 600;
+        }
     }
 
     return $config;
@@ -1435,46 +1452,23 @@ function storageProductInfo(array $order): ?array
     // Sumber utama: config produk di FossBilling admin API.
     // Field yang dikenali di product.config:
     //   storage            — kuota, mis. "100 GB" (wajib untuk produk storage)
-    //   storage_group      — grup Nextcloud (default: slug produk)
-    //   storage_bucket     — prefix bucket S3 (default: slug produk)
-    //   storage_mount      — nama mount/folder (default: judul produk)
+    //   storage_scope      — nama tampilan scope/produk (default: slug produk)
+    //   storage_mount      — alias storage_scope (kompat config lama)
+    //   storage_group      — alias storage_scope (kompat config lama)
+    //   storage_source     — slug folder/source FileBrowser (default: slug kategori produk)
     //   storage_grace_hours— grace period setelah expired (default: 720)
-    //   storage_provider   — provider storage (default: aturan kuota 500GB)
     if ($productId !== null) {
         $fbProduct = fossProductConfigs()[$productId] ?? null;
         if (is_array($fbProduct)) {
-            $fbConfig = is_array($fbProduct['config'] ?? null) ? $fbProduct['config'] : [];
-            $quota = $fbConfig['storage'] ?? null;
-            if ((is_string($quota) || is_int($quota) || is_float($quota)) && trim((string) $quota) !== '') {
-                $slug = trim((string) ($fbProduct['slug'] ?? ''));
-                $title = trim((string) ($fbProduct['title'] ?? ''));
-                $group = isset($fbConfig['storage_group']) && trim((string) $fbConfig['storage_group']) !== ''
-                    ? trim((string) $fbConfig['storage_group']) : $slug;
-                $bucket = isset($fbConfig['storage_bucket']) && trim((string) $fbConfig['storage_bucket']) !== ''
-                    ? trim((string) $fbConfig['storage_bucket']) : $slug;
-                $mount = isset($fbConfig['storage_mount']) && trim((string) $fbConfig['storage_mount']) !== ''
-                    ? trim((string) $fbConfig['storage_mount']) : $title;
-                if ($group !== '' && $bucket !== '' && $mount !== '') {
-                    $info = [
-                        'group' => $group,
-                        'bucket' => $bucket,
-                        'mount' => $mount,
-                        'quota' => trim((string) $quota),
-                    ];
-                    if (isset($fbConfig['storage_grace_hours'])
-                        && is_numeric($fbConfig['storage_grace_hours'])) {
-                        $info['grace_hours'] = (float) $fbConfig['storage_grace_hours'];
-                    }
-                    $info['quota_bytes'] = storageQuotaBytes($info['quota']);
-                    $info['provider'] = storageResolveProvider($fbConfig, $info['quota_bytes']);
-                    return $info;
-                }
+            $resolved = storageInfoFromFbProduct($fbProduct);
+            if ($resolved !== null) {
+                return $resolved;
             }
         }
     }
 
-    // Fallback: map manual di storage/nextcloud.php.
-    $products = nextcloudConfig()['products'];
+    // Fallback: map manual di storage/filebrowser.php.
+    $products = filebrowserConfig()['products'];
     if (!is_array($products) || $products === []) {
         return null;
     }
@@ -1492,29 +1486,23 @@ function storageProductInfo(array $order): ?array
             : mb_strtolower(trim((string) $key));
         if (($productId !== null && $normalizedKey === $productId)
             || ($title !== null && $normalizedKey === $title)) {
+            $scopeName = $info['scope'] ?? $info['mount'] ?? $info['group'] ?? null;
+            if (!is_string($scopeName) || trim($scopeName) === '') {
+                continue;
+            }
+            $scopeName = trim($scopeName, '/');
+            $info['group'] = $scopeName;
+            $info['scope'] = '/' . $scopeName;
+            $info['mount'] = $scopeName;
+            $info['source_slug'] = trim((string) ($info['source_slug'] ?? $info['source'] ?? '')) !== ''
+                ? trim((string) ($info['source_slug'] ?? $info['source']))
+                : filebrowserSlugify($scopeName);
             $info['quota_bytes'] = storageQuotaBytes($info['quota'] ?? null);
-            $info['provider'] = storageResolveProvider($info, (int) $info['quota_bytes']);
             return $info;
         }
     }
 
     return null;
-}
-
-// Pilih provider storage: storage_provider eksplisit menang; default aturan
-// kuota — >= 500 GB ke 'b2', di bawahnya ke 'r2'. 'minio' tetap bisa dipakai
-// lewat storage_provider eksplisit.
-function storageResolveProvider(array $productConfig, int $quotaBytes, ?string $legacyProvider = null): string
-{
-    $explicit = $productConfig['storage_provider'] ?? $productConfig['provider'] ?? null;
-    if (is_string($explicit) && trim($explicit) !== '') {
-        return trim($explicit);
-    }
-    if ($legacyProvider !== null && $legacyProvider !== '') {
-        return $legacyProvider;
-    }
-
-    return $quotaBytes >= 500 * 1073741824 ? 'b2' : 'r2';
 }
 
 function storageQuotaBytes($quota): int
@@ -1538,174 +1526,472 @@ function storageQuotaBytes($quota): int
 }
 
 
-function nextcloudOcs(string $method, string $path, ?string $query = null): array
+// ---- FileBrowser Quantum storage ----
+// Akun filebrowser dibuat otomatis oleh provisioning pipeline
+// (filebrowser-provision.php + filebrowser-storage-sync.sh). Di sini kita hanya
+// menghitung state keinginan per client lalu menuliskannya ke spec JSON yang
+// dikonsumsi script sinkronisasi.
+
+function filebrowserSpecDir(): string
 {
-    $config = nextcloudConfig();
-    $password = trim((string) $config['admin_app_password']);
-    if ($password === '') {
-        throw new DomainException('Nextcloud admin belum dikonfigurasi (NEXTCLOUD_ADMIN_APP_PASSWORD).', 503);
-    }
-    if (!function_exists('curl_init')) {
-        throw new RuntimeException('The PHP cURL extension is unavailable.');
-    }
-
-    $verifyTls = (bool) $config['verify_tls'];
-    $isRead = in_array(strtoupper($method), ['GET', 'HEAD'], true);
-    $url = rtrim((string) $config['url'], '/') . '/ocs/v1.php/' . ltrim($path, '/') . '?format=json';
-    if ($isRead && $query !== null && $query !== '') {
-        $url .= '&' . ltrim($query, '&');
-    }
-
-    $curl = curl_init($url);
-    if ($curl === false) {
-        throw new RuntimeException('Unable to initialize Nextcloud request.');
-    }
-    curl_setopt_array($curl, [
-        CURLOPT_CONNECTTIMEOUT => 4,
-        CURLOPT_TIMEOUT => 10,
-        CURLOPT_CUSTOMREQUEST => strtoupper($method),
-        CURLOPT_USERPWD => $config['admin_user'] . ':' . $password,
-        CURLOPT_HTTPHEADER => ['OCS-APIRequest: true', 'Accept: application/json'],
-        CURLOPT_SSL_VERIFYPEER => $verifyTls,
-        CURLOPT_SSL_VERIFYHOST => $verifyTls ? 2 : 0,
-        CURLOPT_RETURNTRANSFER => true,
-    ]);
-    if (!$isRead && $query !== null) {
-        curl_setopt($curl, CURLOPT_POSTFIELDS, $query);
-    }
-
-    $raw = curl_exec($curl);
-    $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
-    $curlError = curl_error($curl);
-    curl_close($curl);
-
-    if ($raw === false) {
-        throw new RuntimeException('Nextcloud tidak dapat dihubungi: ' . $curlError);
-    }
-    $data = json_decode((string) $raw, true);
-    if (!is_array($data) || !isset($data['ocs']['data'])) {
-        throw new RuntimeException('Nextcloud API error (HTTP ' . $status . ').');
-    }
-    $meta = is_array($data['ocs']['meta'] ?? null) ? $data['ocs']['meta'] : [];
-    if ((int) ($meta['statuscode'] ?? 200) >= 400) {
-        throw new RuntimeException('Nextcloud API: ' . (string) ($meta['message'] ?? 'request gagal'));
-    }
-
-    return $data['ocs']['data'];
+    return dirname(__DIR__, 2) . '/storage/filebrowser-storage';
 }
 
-function nextcloudSyncClientStorage(array $activeOrders, ?int $clientId = null): array
+function filebrowserStateDir(): string
 {
-    $clientId = $clientId ?? currentFossClientId();
-    if ($clientId <= 0) {
-        return ['configured' => false, 'groups' => [], 'quota' => null];
+    return dirname(__DIR__, 2) . '/storage/filebrowser-state';
+}
+
+function filebrowserWriteJson(string $file, array $payload): void
+{
+    $dir = dirname($file);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0770, true);
     }
-    $config = nextcloudConfig();
-    $managedGroups = array_values(array_filter(array_map('strval', (array) ($config['product_groups'] ?? []))));
-    // Sertakan grup dari produk storage di FossBilling agar produk baru
-    // langsung dikelola tanpa update file config.
+    $tmp = $file . '.tmp';
+    $encoded = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    if ($encoded === false || @file_put_contents($tmp, $encoded, LOCK_EX) === false) {
+        return;
+    }
+    @rename($tmp, $file);
+}
+
+// Slug aman untuk nama folder/source: huruf kecil, non [a-z0-9] → '-'.
+function filebrowserSlugify(string $value): string
+{
+    $slug = strtolower(trim($value));
+    $slug = preg_replace('/[^a-z0-9]+/', '-', $slug) ?? '';
+    return trim($slug, '-');
+}
+
+// Root berisi satu folder per produk storage (masing-masing = 1 source
+// FileBrowser). FILEBROWSER_SOURCE contoh: /juicefs.
+function filebrowserSourceRoot(): string
+{
+    return rtrim((string) (filebrowserConfig()['source'] ?? '/juicefs'), '/');
+}
+
+// Backend path source FileBrowser untuk satu produk, mis. /juicefs/global-vault.
+function filebrowserSourcePath(string $sourceSlug): string
+{
+    $paths = filebrowserConfig()['source_paths'] ?? [];
+    foreach ([$sourceSlug, filebrowserSlugify($sourceSlug)] as $key) {
+        if (is_string($key) && $key !== '' && isset($paths[$key])
+            && is_string($paths[$key]) && trim($paths[$key]) !== '') {
+            return rtrim(trim($paths[$key]), '/');
+        }
+    }
+    $slug = filebrowserSlugify($sourceSlug);
+    if ($slug === '') {
+        return filebrowserSourceRoot();
+    }
+    // Slug kategori produk -> source S3 per kategori (clients/<slug>).
+    // Cek SETELAH source_paths agar mapping eksplisit tetap menang.
+    if (in_array($slug, filebrowserCategorySlugs(), true)) {
+        $s3Root = trim((string) (filebrowserConfig()['s3_category_root'] ?? ''), '/');
+        if ($s3Root !== '') {
+            return $s3Root . '/' . $slug;
+        }
+    }
+    return filebrowserSourceRoot() . '/' . $slug;
+}
+
+// Slug kategori FOSSBilling untuk satu produk storage — dipakai sebagai
+// source_slug fallback bila config.storage_source kosong.
+function filebrowserCategorySlug(array $fbProduct): string
+{
+    $category = $fbProduct['category'] ?? null;
+    $title = is_array($category)
+        ? trim((string) ($category['title'] ?? $category['name'] ?? ''))
+        : '';
+    return $title !== '' ? filebrowserSlugify($title) : '';
+}
+
+// Semua slug kategori yang punya minimal satu produk storage enabled.
+function filebrowserCategorySlugs(): array
+{
+    static $cache = null;
+    if ($cache !== null) {
+        return $cache;
+    }
+    $cache = [];
+    foreach (fossProductConfigs() as $fbProduct) {
+        if (!is_array($fbProduct) || storageProductInfoFromFbProduct($fbProduct) === null) {
+            continue;
+        }
+        $categorySlug = filebrowserCategorySlug($fbProduct);
+        if ($categorySlug !== '') {
+            $cache[$categorySlug] = true;
+        }
+    }
+
+    return array_keys($cache);
+}
+
+// Scope user di dalam source produk — selalu namespace per client.
+function filebrowserClientScope(int $clientId): string
+{
+    return '/u' . $clientId;
+}
+
+// Key kuota di state file: "<source-path>::<scope>".
+function filebrowserQuotaKey(int $clientId, string $sourceSlug): string
+{
+    return filebrowserSourcePath($sourceSlug) . '::' . filebrowserClientScope($clientId);
+}
+
+// Semua source path produk storage yang dikenal (untuk coverage revokasi:
+// scope-sync me-replace scope per source, jadi client tanpa order aktif di
+// source tsb otomatis kehilangan akses).
+function filebrowserAllSourcePaths(): array
+{
+    $paths = [];
     foreach (fossProductConfigs() as $fbProduct) {
         if (!is_array($fbProduct)) {
             continue;
         }
-        $fbConfig = is_array($fbProduct['config'] ?? null) ? $fbProduct['config'] : [];
-        $quota = $fbConfig['storage'] ?? null;
-        if (!is_scalar($quota) || trim((string) $quota) === '') {
-            continue;
-        }
-        $group = isset($fbConfig['storage_group']) && trim((string) $fbConfig['storage_group']) !== ''
-            ? trim((string) $fbConfig['storage_group'])
-            : trim((string) ($fbProduct['slug'] ?? ''));
-        if ($group !== '') {
-            $managedGroups[] = $group;
+        $info = storageProductInfoFromFbProduct($fbProduct);
+        if ($info !== null) {
+            $paths[$info['source_slug']] = true;
         }
     }
-    $managedGroups = array_values(array_unique($managedGroups));
-    $ncUser = 'fb_' . $clientId;
-
-    $desiredGroups = [];
-    $matched = false;
-    foreach ($activeOrders as $order) {
-        $info = storageProductInfo($order);
-        if ($info === null) {
-            continue;
-        }
-        $matched = true;
-        if (is_string($info['group'] ?? null) && $info['group'] !== '') {
-            $desiredGroups[] = $info['group'];
+    $products = filebrowserConfig()['products'] ?? [];
+    if (is_array($products)) {
+        foreach ($products as $key => $pinfo) {
+            if (!is_array($pinfo)) {
+                continue;
+            }
+            $slug = trim((string) ($pinfo['source_slug'] ?? $pinfo['source'] ?? ''));
+            if ($slug === '') {
+                $scopeName = $pinfo['scope'] ?? $pinfo['mount'] ?? $pinfo['group'] ?? (is_string($key) ? $key : '');
+                $slug = filebrowserSlugify(trim((string) $scopeName, '/'));
+            }
+            if ($slug !== '') {
+                $paths[$slug] = true;
+            }
         }
     }
-    $desiredGroups = array_values(array_unique($desiredGroups));
+    $out = array_map('filebrowserSourcePath', array_keys($paths));
+    $revocationPaths = filebrowserConfig()['revocation_source_paths'] ?? [];
+    if (is_array($revocationPaths)) {
+        foreach ($revocationPaths as $revocationPath) {
+            $revocationPath = trim((string) $revocationPath);
+            if ($revocationPath !== '' && str_starts_with($revocationPath, '/')) {
+                $out[] = $revocationPath;
+            }
+        }
+    }
+    $out = array_values(array_unique($out));
+    sort($out);
+    return $out;
+}
 
-    // Nextcloud 35 mewajibkan password confirmation untuk mengubah grup/kuota
-    // via Provisioning API, jadi mutasi dilakukan script provisioning lewat
-    // occ (jalan sebagai www-data). Di sini kita hanya menghitung state
-    // keinginan lalu menuliskannya ke spec.
-    $homeQuota = trim((string) ($config['home_quota'] ?? '0 B'));
-    if ($homeQuota === '') {
-        $homeQuota = '0 B';
+// Info storage lengkap (group/scope/mount/source_slug/quota/quota_bytes/
+// grace_hours) dari array product FOSSBilling — dipakai storageProductInfo
+// maupun override paket saat downgrade terjadwal.
+function storageInfoFromFbProduct(array $fbProduct): ?array
+{
+    $resolved = storageProductInfoFromFbProduct($fbProduct);
+    if ($resolved === null) {
+        return null;
+    }
+    $fbConfig = is_array($fbProduct['config'] ?? null) ? $fbProduct['config'] : [];
+    $scopeName = trim((string) ($resolved['scope'] ?? ''), '/');
+    $info = [
+        'group' => $scopeName,
+        'scope' => '/' . $scopeName,
+        'mount' => $scopeName,
+        'source_slug' => $resolved['source_slug'],
+        'quota' => trim((string) ($fbConfig['storage'] ?? '')),
+        'quota_bytes' => $resolved['quota_bytes'],
+    ];
+    if (isset($fbConfig['storage_grace_hours'])
+        && is_numeric($fbConfig['storage_grace_hours'])) {
+        $info['grace_hours'] = (float) $fbConfig['storage_grace_hours'];
     }
 
-    $user = null;
-    try {
-        $user = nextcloudOcs('GET', 'cloud/users/' . rawurlencode($ncUser));
-    } catch (Throwable $error) {
-        error_log('Nextcloud user info error ' . $ncUser . ': ' . $error->getMessage());
-    }
-    $currentGroups = is_array($user) ? array_values(array_map('strval', (array) ($user['groups'] ?? []))) : [];
-    $kept = array_values(array_diff($currentGroups, $managedGroups));
-    $newGroups = array_values(array_unique(array_merge($kept, array_intersect($desiredGroups, $managedGroups))));
+    return $info;
+}
 
-    $specFile = dirname(__DIR__, 2) . '/storage/nextcloud-mounts.json';
-    $spec = is_file($specFile) ? json_decode((string) @file_get_contents($specFile), true) : null;
-    if (is_array($spec)) {
-        if (!is_array($spec['users'][$ncUser] ?? null)) {
-            $spec['users'][$ncUser] = [
-                'mounts' => [],
-                'retained_buckets' => [],
-                'decommission_buckets' => [],
-            ];
+// Resolve info storage dari array product FOSSBilling (satu item get_list).
+function storageProductInfoFromFbProduct(array $fbProduct): ?array
+{
+    $status = strtolower(trim((string) ($fbProduct['status'] ?? 'enabled')));
+    if ($status !== '' && $status !== 'enabled') {
+        return null;
+    }
+    $fbConfig = is_array($fbProduct['config'] ?? null) ? $fbProduct['config'] : [];
+    $quota = $fbConfig['storage'] ?? null;
+    if (!is_string($quota) && !is_int($quota) && !is_float($quota)) {
+        return null;
+    }
+    if (trim((string) $quota) === '') {
+        return null;
+    }
+    $slug = trim((string) ($fbProduct['slug'] ?? ''));
+    $title = trim((string) ($fbProduct['title'] ?? ''));
+    $scopeName = '';
+    foreach (['storage_scope', 'storage_mount', 'storage_group'] as $key) {
+        $candidate = $fbConfig[$key] ?? null;
+        if (is_string($candidate) && trim($candidate) !== '') {
+            $scopeName = trim($candidate);
+            break;
         }
-        $spec['users'][$ncUser]['groups'] = $desiredGroups;
-        $spec['users'][$ncUser]['home_quota'] = $homeQuota;
-        $spec['managed_groups'] = $managedGroups;
-        $tmp = $specFile . '.tmp';
-        $payload = json_encode($spec, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-        if (@file_put_contents($tmp, $payload, LOCK_EX) !== false) {
-            @rename($tmp, $specFile);
-        }
+    }
+    if ($scopeName === '') {
+        $scopeName = $slug !== '' ? $slug : $title;
+    }
+    if ($scopeName === '') {
+        return null;
+    }
+    $sourceSlug = trim((string) ($fbConfig['storage_source'] ?? ''));
+    if ($sourceSlug === '') {
+        // Default: slug kategori produk — satu source FileBrowser per
+        // kategori, terisolasi penuh antar kategori.
+        $sourceSlug = filebrowserCategorySlug($fbProduct);
+    }
+    if ($sourceSlug === '') {
+        $sourceSlug = $slug !== '' ? $slug : filebrowserSlugify($scopeName);
     }
 
     return [
-        'configured' => $matched || trim((string) nextcloudConfig()['admin_app_password']) !== '',
-        'groups' => $newGroups,
-        'quota' => is_array($user['quota'] ?? null) ? $user['quota'] : null,
+        'source_slug' => $sourceSlug,
+        'scope' => '/' . trim($scopeName, '/'),
+        'quota_bytes' => storageQuotaBytes(trim((string) $quota)),
     ];
 }
 
-function writeNextcloudMountSpec(array $orders, ?int $clientId = null): void
+// ---- Perubahan paket storage (upgrade prorata / downgrade terjadwal) ----
+// Spec dispatch: storage/storage-changes/<client_id>.json
+//   upgrades:   order_id => {invoice_id, from_product_id, to_product_id, charge, created_at}
+//   downgrades: order_id => {from_product_id, to_product_id, effective_at, created_at}
+// Upgrade baru diterapkan setelah invoice prorata lunas; downgrade langsung
+// menukar product_id order (renewal menagih paket baru) tapi spec storage
+// tetap memakai kuota produk lama sampai effective_at (expires_at order).
+
+function storageChangesStoreFile(int $clientId): ?string
+{
+    if ($clientId <= 0) {
+        return null;
+    }
+    $dir = dirname(__DIR__, 2) . '/storage/storage-changes';
+    if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) {
+        return null;
+    }
+
+    return $dir . '/' . $clientId . '.json';
+}
+
+function loadStorageChanges(int $clientId): array
+{
+    $file = storageChangesStoreFile($clientId);
+    if ($file === null || !is_file($file)) {
+        return ['upgrades' => [], 'downgrades' => [], 'renewals' => []];
+    }
+    $data = json_decode((string) @file_get_contents($file), true);
+    if (!is_array($data)) {
+        return ['upgrades' => [], 'downgrades' => [], 'renewals' => []];
+    }
+
+    return [
+        'upgrades' => is_array($data['upgrades'] ?? null) ? $data['upgrades'] : [],
+        'downgrades' => is_array($data['downgrades'] ?? null) ? $data['downgrades'] : [],
+        'renewals' => is_array($data['renewals'] ?? null) ? $data['renewals'] : [],
+    ];
+}
+
+function saveStorageChanges(int $clientId, array $changes): void
+{
+    $file = storageChangesStoreFile($clientId);
+    if ($file === null) {
+        return;
+    }
+    $changes['upgrades'] = array_values($changes['upgrades'] ?? []);
+    $changes['downgrades'] = array_values($changes['downgrades'] ?? []);
+    $changes['renewals'] = array_values($changes['renewals'] ?? []);
+    $tmp = $file . '.tmp';
+    $encoded = json_encode($changes);
+    if ($encoded !== false && @file_put_contents($tmp, $encoded, LOCK_EX) !== false) {
+        @rename($tmp, $file);
+    }
+}
+
+// Downgrade yang masih menahan kuota produk lama: order_id => from_product_id.
+function activeStorageDowngrades(int $clientId, ?int $now = null): array
+{
+    $now = $now ?? time();
+    $map = [];
+    foreach (loadStorageChanges($clientId)['downgrades'] as $entry) {
+        if (!is_array($entry)) {
+            continue;
+        }
+        $effectiveAt = isset($entry['effective_at']) && is_string($entry['effective_at'])
+            ? strtotime($entry['effective_at']) : null;
+        $orderId = (string) ($entry['order_id'] ?? '');
+        $fromProductId = (string) ($entry['from_product_id'] ?? '');
+        if ($orderId === '' || $fromProductId === '' || $effectiveAt === null || $effectiveAt <= $now) {
+            continue;
+        }
+        $map[$orderId] = $fromProductId;
+    }
+
+    return $map;
+}
+
+// Katalog produk storage: product_id => info + harga per periode.
+// Hanya produk dengan config.storage valid (produk storage sungguhan).
+function storageCatalog(): array
+{
+    static $catalog = null;
+    if ($catalog !== null) {
+        return $catalog;
+    }
+    $catalog = [];
+    foreach (fossProductConfigs() as $productId => $fbProduct) {
+        if (!is_array($fbProduct)) {
+            continue;
+        }
+        $info = storageInfoFromFbProduct($fbProduct);
+        if ($info === null) {
+            continue;
+        }
+        $prices = [];
+        $recurrent = $fbProduct['pricing']['recurrent'] ?? null;
+        if (is_array($recurrent)) {
+            foreach ($recurrent as $period => $priceInfo) {
+                if (is_array($priceInfo) && ($priceInfo['enabled'] ?? false) === true
+                    && is_numeric($priceInfo['price'] ?? null)) {
+                    $prices[(string) $period] = (float) $priceInfo['price'];
+                }
+            }
+        }
+        $catalog[(string) $productId] = [
+            'product_id' => (string) $productId,
+            'title' => (string) ($fbProduct['title'] ?? ''),
+            'slug' => (string) ($fbProduct['slug'] ?? ''),
+            'source_slug' => (string) $info['source_slug'],
+            'quota' => (string) ($info['quota'] ?? ''),
+            'quota_bytes' => (int) ($info['quota_bytes'] ?? 0),
+            'prices' => $prices,
+        ];
+    }
+
+    return $catalog;
+}
+
+// Samakan _storage_info order dengan downgrade pending: selama effective_at
+// belum lewat, kuota efektif masih produk lama (from_product_id).
+function applyStorageDowngradeOverrides(array $orders, array $changes, ?int $now = null): array
+{
+    $now = $now ?? time();
+    foreach ($orders as &$order) {
+        if (!is_array($order) || !isset($order['id'])) {
+            continue;
+        }
+        $entry = null;
+        foreach ($changes['downgrades'] ?? [] as $candidate) {
+            if (is_array($candidate) && (string) ($candidate['order_id'] ?? '') === (string) $order['id']) {
+                $entry = $candidate;
+                break;
+            }
+        }
+        $effectiveAt = is_array($entry) && isset($entry['effective_at']) && is_string($entry['effective_at'])
+            ? strtotime($entry['effective_at']) : null;
+        if ($effectiveAt === null || $effectiveAt <= $now) {
+            continue;
+        }
+        $fromProductId = (string) ($entry['from_product_id'] ?? '');
+        $fromInfo = $fromProductId !== ''
+            ? storageInfoFromFbProduct(fossProductConfigs()[$fromProductId] ?? [])
+            : null;
+        if ($fromInfo !== null) {
+            $order['_storage_info'] = $fromInfo;
+        }
+    }
+    unset($order);
+
+    return $orders;
+}
+
+// Produk storage lain dalam source yang sama, diurutkan kuota menaik.
+// $currentQuotaBytes dipakai memisahkan upgrade (> ) dan downgrade (< ).
+function storageTierOptions(string $sourceSlug, int $currentQuotaBytes): array
+{
+    $siblings = [];
+    foreach (storageCatalog() as $product) {
+        if ($product['source_slug'] !== $sourceSlug || $product['quota_bytes'] === $currentQuotaBytes) {
+            continue;
+        }
+        $siblings[] = $product;
+    }
+    usort($siblings, static fn (array $a, array $b): int => $a['quota_bytes'] <=> $b['quota_bytes']);
+
+    return $siblings;
+}
+
+// Tulis spec provisioning untuk satu client FossBilling (format v2 — per source).
+// Spec: {"client_id":N,"username":"user@example.com",
+//        "sources":["/juicefs/global-vault","/juicefs/global-turbo"],
+//        "scopes":[{"source":"/juicefs/global-vault","scope":"/u4",
+//                   "name":"Global Vault 1 TB","quotaBytes":1099511627776,
+//                   "grace":false}],
+//        "decommission":[{"source":"...","scope":"/u4"}],
+//        "updated_at":"..."}
+// Setiap client mendapat namespace /u<client_id> di dalam source produknya
+// masing-masing — folder, scope, dan kuota tidak pernah berbagi antar client
+// MAUPUN antar produk. 'scopes' = akses aktif + dalam grace period;
+// 'decommission' = scope yang aksesnya harus dicabut (data TIDAK dihapus).
+// 'sources' = semua source produk yang dikenal — dipakai sync untuk me-revoke
+// scope yang tidak lagi ada di spec (replace semantics per source).
+function writeFilebrowserStorageSpec(array $orders, ?int $clientId = null, ?string $username = null): void
 {
     $clientId = $clientId ?? currentFossClientId();
     if ($clientId <= 0) {
         return;
     }
-    $ncUser = 'fb_' . $clientId;
+    if ($username === null || trim($username) === '') {
+        $username = (string) ($_SESSION['fossbilling_client']['email'] ?? '');
+    }
+    if (!filter_var($username, FILTER_VALIDATE_EMAIL)) {
+        // Cron path tidak punya sesi — ambil email via admin API.
+        try {
+            $client = callFossBillingAdmin('client/get', ['id' => $clientId]);
+            $candidate = $client['result']['email'] ?? null;
+            if (is_string($candidate) && filter_var($candidate, FILTER_VALIDATE_EMAIL)) {
+                $username = $candidate;
+            }
+        } catch (Throwable $error) {
+            error_log('FileBrowser spec: gagal mengambil email client ' . $clientId . ': ' . $error->getMessage());
+        }
+    }
+    if (!filter_var($username, FILTER_VALIDATE_EMAIL)) {
+        return;
+    }
+
     $now = time();
     $startOfToday = strtotime('today');
+    $clientScope = filebrowserClientScope($clientId);
 
-    // State per provider|bucket: mount (aktif) > retained (grace) > decommission
-    $mounts = [];
-    $retained = [];
+    // source_slug => ['quota_bytes' => int, 'grace' => bool, 'name' => string]
+    $scopes = [];
     $decommission = [];
+    // Order dengan downgrade terjadwal tetap memakai kuota/produk lama sampai
+    // effective_at — product_id order sudah ditukar agar renewal menagih paket
+    // baru, jadi info storage-nya dioverride di sini.
+    $downgradeOverrides = activeStorageDowngrades($clientId, $now);
     foreach ($orders as $order) {
-        $info = storageProductInfo($order);
-        if ($info === null || !is_string($info['group'] ?? null) || $info['group'] === '') {
+        $orderIdKey = (string) ($order['id'] ?? '');
+        $overrideProductId = $downgradeOverrides[$orderIdKey] ?? null;
+        $info = $overrideProductId !== null
+            ? (storageInfoFromFbProduct(fossProductConfigs()[$overrideProductId] ?? []) ?? storageProductInfo($order))
+            : storageProductInfo($order);
+        if ($info === null) {
             continue;
         }
-        $bucketBase = is_string($info['bucket'] ?? null) && $info['bucket'] !== '' ? $info['bucket'] : $info['group'];
-        $provider = is_string($info['provider'] ?? null) && $info['provider'] !== '' ? $info['provider'] : 'default';
-        $bucket = $bucketBase . '-' . $clientId;
-        $stateKey = $provider . '|' . $bucket;
+        $sourceSlug = (string) ($info['source_slug'] ?? '');
+        if ($sourceSlug === '' || !preg_match('/^[a-z0-9][a-z0-9-]*$/', $sourceSlug)) {
+            continue;
+        }
 
         $status = strtolower((string) ($order['status'] ?? ''));
         $expiresAt = $order['expires_at'] ?? null;
@@ -1713,91 +1999,120 @@ function writeNextcloudMountSpec(array $orders, ?int $clientId = null): void
         $isActive = in_array($status, ['active', 'paid'], true)
             && ($expiry === null || $expiry >= $startOfToday);
 
+        $graceHours = (float) ($info['grace_hours'] ?? 720);
+        $quotaBytes = (int) ($info['quota_bytes'] ?? 0);
+        $displayName = (string) ($info['mount'] ?? $info['group'] ?? $sourceSlug);
+
         if ($isActive) {
-            $name = is_string($info['mount'] ?? null) && $info['mount'] !== '' ? $info['mount'] : $info['group'];
-            $mounts[$stateKey] = [
-                'name' => $name,
-                'group' => $info['group'],
-                'bucket' => $bucket,
-                'provider' => $provider,
-                'credentials_key' => $ncUser,
-                'expires_at' => is_string($expiresAt) ? $expiresAt : null,
-            ];
-            unset($retained[$stateKey], $decommission[$stateKey]);
-            continue;
-        }
-        if (isset($mounts[$stateKey]) || isset($retained[$stateKey]) || isset($decommission[$stateKey])) {
+            $entry = $scopes[$sourceSlug] ?? ['quota_bytes' => 0, 'grace_quota_bytes' => 0, 'grace' => false, 'active' => false, 'name' => $displayName];
+            $entry['quota_bytes'] += $quotaBytes;
+            $entry['grace'] = $entry['grace'] || $graceHours > 0;
+            $entry['active'] = true;
+            $scopes[$sourceSlug] = $entry;
             continue;
         }
 
-        // order non-aktif: tentukan akhir grace period
+        // Order non-aktif: scope tetap diberikan selama grace period.
+        // Akses dibatasi read-only (view+download) — upload/modify/delete/
+        // create ditolak FileBrowser. Kuota grace hanya dipakai bila tidak
+        // ada order aktif di source yang sama (maksimum paket grace, bukan
+        // jumlah — order canceled bertumpuk tidak boleh menggelembungkan kuota).
         $anchor = $expiry;
         if ($anchor === null) {
             $anchorCandidate = $order['canceled_at'] ?? $order['created_at'] ?? null;
             $anchor = is_string($anchorCandidate) && $anchorCandidate !== '' ? strtotime($anchorCandidate) : $now;
         }
-        $graceHours = (float) ($info['grace_hours'] ?? 720);
-        $lifecycleEntry = ['bucket' => $bucket, 'provider' => $provider];
         if ($anchor + $graceHours * 3600 > $now) {
-            $retained[$stateKey] = $lifecycleEntry;
+            $entry = $scopes[$sourceSlug] ?? ['quota_bytes' => 0, 'grace_quota_bytes' => 0, 'grace' => true, 'active' => false, 'name' => $displayName];
+            $entry['grace'] = true;
+            $entry['grace_quota_bytes'] = max($entry['grace_quota_bytes'], $quotaBytes);
+            $scopes[$sourceSlug] = $entry;
         } else {
-            $decommission[$stateKey] = $lifecycleEntry;
+            $decommission[$sourceSlug] = true;
         }
     }
 
-    $dir = dirname(__DIR__, 2) . '/storage';
-    if (!is_dir($dir)) {
-        @mkdir($dir, 0770, true);
+    $specScopes = [];
+    foreach ($scopes as $sourceSlug => $entry) {
+        $isActiveSource = !empty($entry['active']);
+        $specScope = [
+            'source' => filebrowserSourcePath($sourceSlug),
+            'scope' => $clientScope,
+            'name' => $entry['name'],
+            'quotaBytes' => $isActiveSource ? $entry['quota_bytes'] : $entry['grace_quota_bytes'],
+            'grace' => $entry['grace'],
+        ];
+        // Scope murni grace (tanpa order aktif di source yang sama) →
+        // read-only. Source lain dengan order aktif tetap full access —
+        // permissions di FileBrowser bersifat per source+scope.
+        if (!$isActiveSource) {
+            $specScope['permissions'] = [
+                'view' => true,
+                'download' => true,
+                'modify' => false,
+                'delete' => false,
+                'create' => false,
+            ];
+        }
+        $specScopes[] = $specScope;
     }
-    $file = $dir . '/nextcloud-mounts.json';
-    $existing = is_file($file) ? json_decode((string) @file_get_contents($file), true) : null;
-    $all = is_array($existing) && is_array($existing['users'] ?? null) ? $existing['users'] : [];
+    usort($specScopes, static fn(array $a, array $b): int => strcmp($a['source'], $b['source']));
 
-    $entry = array_merge(is_array($all[$ncUser] ?? null) ? $all[$ncUser] : [], [
-        'mounts' => array_values($mounts),
-        'retained_buckets' => array_values($retained),
-        'decommission_buckets' => array_values($decommission),
+    $decomList = [];
+    foreach (array_keys($decommission) as $sourceSlug) {
+        $decomList[] = [
+            'source' => filebrowserSourcePath($sourceSlug),
+            'scope' => $clientScope,
+        ];
+    }
+
+    filebrowserWriteJson(filebrowserSpecDir() . '/' . $clientId . '.json', [
+        'client_id' => $clientId,
+        'username' => $username,
+        'sources' => filebrowserAllSourcePaths(),
+        'scopes' => $specScopes,
+        'decommission' => $decomList,
+        'updated_at' => date('c'),
     ]);
-    $hadEntry = isset($all[$ncUser]);
-    if ($entry['mounts'] !== [] || $entry['retained_buckets'] !== [] || $entry['decommission_buckets'] !== [] || $hadEntry) {
-        $all[$ncUser] = $entry;
-    } else {
-        unset($all[$ncUser]);
-    }
-    $tmp = $file . '.tmp';
-    // Spec providers: hanya field non-secret (kredensial admin dibaca dari
-    // env saat provisioning, bukan disimpan di spec).
-    $providers = [];
-    $rawProviders = nextcloudConfig()['providers'] ?? null;
-    $legacyS3 = is_array(nextcloudConfig()['s3'] ?? null) ? nextcloudConfig()['s3'] : [];
-    if (is_array($rawProviders) && $rawProviders !== []) {
-        foreach ($rawProviders as $pname => $pconf) {
-            if (!is_array($pconf)) {
-                continue;
-            }
-            $providers[(string) $pname] = [
-                'type' => (string) ($pconf['type'] ?? 's3-admin'),
-                's3' => is_array($pconf['s3'] ?? null) ? $pconf['s3'] : $legacyS3,
-            ] + array_intersect_key($pconf, array_flip([
-                'account_id', 'api_url', 'admin_user_env', 'admin_pass_env',
-                's3_key_env', 's3_secret_env',
-            ]));
-        }
-    }
-    if ($providers === []) {
-        $providers = ['default' => ['type' => 's3-admin', 's3' => $legacyS3]];
-    }
-    // Pertahankan key top-level lain (mis. managed_groups) yang ditulis
-    // nextcloudSyncClientStorage.
-    $payload = json_encode(array_merge(is_array($existing) ? $existing : [], [
-        's3' => $legacyS3,
-        'providers' => $providers,
-        'users' => $all,
-    ]), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-    if (@file_put_contents($tmp, $payload, LOCK_EX) !== false) {
-        @rename($tmp, $file);
-    }
 }
+
+// Ringkasan storage untuk dashboard client: dibaca dari state file yang
+// ditulis filebrowser-storage-sync.sh (berisi pemakaian kuota aktual).
+function filebrowserStorageState(?int $clientId = null): ?array
+{
+    $clientId = $clientId ?? currentFossClientId();
+    if ($clientId <= 0) {
+        return null;
+    }
+    $file = filebrowserStateDir() . '/' . $clientId . '.json';
+    if (!is_file($file)) {
+        return null;
+    }
+    $state = json_decode((string) @file_get_contents($file), true);
+    return is_array($state) ? $state : null;
+}
+
+// Mint JWT HS256 untuk login iframe filebrowser (?jwt=). Klaim minimal:
+// sub = username filebrowser (= email FOSSBilling), exp = kedaluwarsa.
+function filebrowserMintJwt(string $username): string
+{
+    $config = filebrowserConfig();
+    $secret = (string) ($config['jwt_secret'] ?? '');
+    if ($secret === '') {
+        throw new DomainException('FileBrowser belum dikonfigurasi (FILEBROWSER_JWT_SECRET).', 503);
+    }
+    $now = time();
+    $ttl = max(60, (int) ($config['jwt_ttl'] ?? 600));
+    $encode = static function (array $data): string {
+        return rtrim(strtr(base64_encode((string) json_encode($data)), '+/', '-_'), '=');
+    };
+    $header = $encode(['alg' => 'HS256', 'typ' => 'JWT']);
+    $payload = $encode(['sub' => $username, 'iat' => $now, 'exp' => $now + $ttl]);
+    $signature = hash_hmac('sha256', $header . '.' . $payload, $secret, true);
+    return $header . '.' . $payload . '.' . rtrim(strtr(base64_encode($signature), '+/', '-_'), '=');
+}
+
+
 
 function clientPaymentsFilePath(int $clientId): string
 {
@@ -2586,6 +2901,813 @@ function mergeDuplicateServiceOrders(array $orders): array
     return $result;
 }
 
+// ---- Upgrade/downgrade paket storage ----
+
+// Order storage milik client untuk aksi perubahan paket. Mengembalikan baris
+// order mentah FOSSBilling (field id/product_id/status/period/expires_at/dst).
+function clientOrderRows(): array
+{
+    $response = callFossBillingClient('order/get_list', ['per_page' => 100]);
+    $list = $response['result']['list'] ?? null;
+
+    return is_array($list) ? $list : [];
+}
+
+// Order aktif yang produknya adalah produk storage (config.storage valid).
+function activeStorageOrderRows(array $orders): array
+{
+    $out = [];
+    foreach ($orders as $order) {
+        if (!is_array($order)) {
+            continue;
+        }
+        if (!in_array(strtolower((string) ($order['status'] ?? '')), ['active', 'paid'], true)) {
+            continue;
+        }
+        $info = storageProductInfo($order);
+        if ($info === null || !isset($order['id'])) {
+            continue;
+        }
+        $order['_storage_info'] = $info;
+        $out[] = $order;
+    }
+
+    return $out;
+}
+
+// Per order storage, pilih target produk dalam source yang sama.
+// Arah ditentukan perbandingan quota_bytes: > upgrade, < downgrade.
+function storageChangeTarget(array $order, string $targetProductId): ?array
+{
+    $info = is_array($order['_storage_info'] ?? null) ? $order['_storage_info'] : storageProductInfo($order);
+    $sourceSlug = (string) ($info['source_slug'] ?? '');
+    $currentQuota = (int) ($info['quota_bytes'] ?? 0);
+    if ($sourceSlug === '' || $currentQuota <= 0) {
+        return null;
+    }
+    $target = storageCatalog()[$targetProductId] ?? null;
+    if (!is_array($target) || $target['source_slug'] !== $sourceSlug) {
+        return null;
+    }
+    if ($target['quota_bytes'] === $currentQuota) {
+        return null;
+    }
+
+    return $target;
+}
+
+// Order storage aktif client dikelompokkan per source_slug. Info storage
+// sudah efektif (override downgrade pending diterapkan), jadi paket yang
+// sedang berjalan tetap dianggap "aktif" untuk keperluan deteksi konflik.
+function activeStorageOrdersBySource(int $clientId): array
+{
+    static $cache = [];
+    if ($clientId <= 0) {
+        return [];
+    }
+    if (isset($cache[$clientId])) {
+        return $cache[$clientId];
+    }
+    $orders = activeStorageOrderRows(applyPaidStorageUpgrades($clientId, clientOrderRows()));
+    $orders = applyStorageDowngradeOverrides($orders, loadStorageChanges($clientId));
+    $bySource = [];
+    foreach ($orders as $order) {
+        // Order kedaluwarsa tidak menghalangi pembelian paket baru.
+        $expiresTs = fossBillingOrderTs($order['expires_at'] ?? null);
+        if ($expiresTs !== null && $expiresTs < strtotime('today')) {
+            continue;
+        }
+        $info = $order['_storage_info'] ?? null;
+        $sourceSlug = is_array($info) ? (string) ($info['source_slug'] ?? '') : '';
+        if ($sourceSlug === '') {
+            continue;
+        }
+        $bySource[$sourceSlug][] = $order;
+    }
+
+    return $cache[$clientId] = $bySource;
+}
+
+// Satu kategori storage (source_slug yang sama) hanya boleh punya SATU order
+// aktif — paket berbeda harus lewat ubah paket (upgrade/downgrade), bukan
+// order baru yang kuotanya menjumlah. Produk yang SAMA tetap boleh dibeli
+// (perpanjangan/tambah durasi, digabung mergeDuplicateServiceOrders).
+//
+// $cartItems = item keranjang hasil cartResponse() — diperiksa juga agar dua
+// paket berbeda dalam satu kategori tidak bisa masuk keranjang bersamaan.
+// Return payload konflik untuk respons 409, atau null bila boleh lanjut.
+function storagePurchaseConflict(int $clientId, string $productId, array $cartItems): ?array
+{
+    $target = storageCatalog()[$productId] ?? null;
+    if (!is_array($target)) {
+        return null;
+    }
+    $sourceSlug = (string) ($target['source_slug'] ?? '');
+    if ($sourceSlug === '') {
+        return null;
+    }
+
+    // Konflik di dalam keranjang: item lain dengan source_slug sama tapi
+    // product_id berbeda.
+    foreach ($cartItems as $item) {
+        $itemProductId = isset($item['product_id']) ? (string) $item['product_id'] : '';
+        if ($itemProductId === '' || $itemProductId === $productId) {
+            continue;
+        }
+        $itemTarget = storageCatalog()[$itemProductId] ?? null;
+        if (is_array($itemTarget) && (string) ($itemTarget['source_slug'] ?? '') === $sourceSlug) {
+            return [
+                'kind' => 'cart',
+                'source_slug' => $sourceSlug,
+                'existing_product_id' => $itemProductId,
+                'existing_title' => (string) ($item['title'] ?? ($itemTarget['title'] ?? '')),
+                'target_product_id' => $productId,
+                'target_title' => (string) ($target['title'] ?? ''),
+            ];
+        }
+    }
+
+    $orders = activeStorageOrdersBySource($clientId)[$sourceSlug] ?? [];
+    if ($orders === []) {
+        return null;
+    }
+    foreach ($orders as $order) {
+        if ((string) ($order['product_id'] ?? '') === $productId) {
+            // Produk yang sama dengan order aktif = perpanjangan, diizinkan.
+            return null;
+        }
+    }
+
+    // Order representatif = kuota efektif terbesar (pakai yang sedang berlaku
+    // bila masih ada sisa order ganda warisan bug lama).
+    usort($orders, static function (array $a, array $b): int {
+        $qa = (int) ($a['_storage_info']['quota_bytes'] ?? 0);
+        $qb = (int) ($b['_storage_info']['quota_bytes'] ?? 0);
+        if ($qa !== $qb) {
+            return $qb <=> $qa;
+        }
+        $ea = fossBillingOrderTs($a['expires_at'] ?? null) ?? 0;
+        $eb = fossBillingOrderTs($b['expires_at'] ?? null) ?? 0;
+
+        return $eb <=> $ea;
+    });
+    $order = $orders[0];
+    $info = is_array($order['_storage_info'] ?? null) ? $order['_storage_info'] : [];
+    $currentQuota = (int) ($info['quota_bytes'] ?? 0);
+
+    return [
+        'kind' => 'order',
+        'order_id' => (string) ($order['id'] ?? ''),
+        'order_title' => (string) ($order['title'] ?? ''),
+        'source_slug' => $sourceSlug,
+        'current_product_id' => (string) ($order['product_id'] ?? ''),
+        'current_title' => (string) ($order['title'] ?? ''),
+        'current_quota' => (string) ($info['quota'] ?? ''),
+        'target_product_id' => $productId,
+        'target_title' => (string) ($target['title'] ?? ''),
+        'target_quota' => (string) ($target['quota'] ?? ''),
+        'direction' => $target['quota_bytes'] > $currentQuota ? 'upgrade' : 'downgrade',
+    ];
+}
+
+// Pesan error untuk konflik pembelian paket storage.
+function storagePurchaseConflictMessage(array $conflict): string
+{
+    if (($conflict['kind'] ?? '') === 'cart') {
+        return 'Keranjang sudah berisi "' . ($conflict['existing_title'] ?? '')
+            . '" yang satu kategori storage dengan "' . ($conflict['target_title'] ?? '')
+            . '". Hapus salah satu, atau gunakan Ubah Paket untuk ganti kapasitas.';
+    }
+
+    return 'Paket "' . ($conflict['target_title'] ?? '') . '" masih satu kategori dengan paket aktif Anda.'
+        . ' Gunakan Ubah Paket untuk upgrade/downgrade — paket yang sama tetap bisa dibeli untuk menambah durasi.';
+}
+
+// Konsolidasi order storage ganda warisan bug lama: kategori yang sama hanya
+// boleh punya satu order aktif. Pemenang = kuota terbesar (seri: expires_at
+// terjauh), sisanya dibatalkan. Dipanggil di services & storage-refresh.
+function reconcileDuplicateStorageOrders(array $orders, int $clientId): array
+{
+    $groups = [];
+    foreach ($orders as $index => $order) {
+        if (!is_array($order) || !isset($order['id'])) {
+            continue;
+        }
+        if (!in_array(strtolower((string) ($order['status'] ?? '')), ['active', 'paid'], true)) {
+            continue;
+        }
+        // Order kedaluwarsa (status belum di-update cron) tidak ikut
+        // direkonsiliasi — jangan biarkan ia "menang" atas order yang valid.
+        $expiresTs = fossBillingOrderTs($order['expires_at'] ?? null);
+        if ($expiresTs !== null && $expiresTs < strtotime('today')) {
+            continue;
+        }
+        $info = storageProductInfo($order);
+        $sourceSlug = is_array($info) ? (string) ($info['source_slug'] ?? '') : '';
+        if ($sourceSlug === '') {
+            continue;
+        }
+        $groups[$sourceSlug][] = $index;
+    }
+
+    $cancelIds = [];
+    foreach ($groups as $indexes) {
+        // Hanya rekonsiliasi bila ada produk BERBEDA dalam satu kategori.
+        // Duplikat produk yang sama dibiarkan — ditangani
+        // mergeDuplicateServiceOrders (perpanjangan expires_at).
+        $productIds = [];
+        foreach ($indexes as $index) {
+            $productIds[(string) ($orders[$index]['product_id'] ?? '')] = true;
+        }
+        if (count($productIds) < 2) {
+            continue;
+        }
+        usort($indexes, static function (int $a, int $b) use ($orders): int {
+            $infoA = storageProductInfo($orders[$a]);
+            $infoB = storageProductInfo($orders[$b]);
+            $qa = (int) (is_array($infoA) ? ($infoA['quota_bytes'] ?? 0) : 0);
+            $qb = (int) (is_array($infoB) ? ($infoB['quota_bytes'] ?? 0) : 0);
+            if ($qa !== $qb) {
+                return $qb <=> $qa;
+            }
+            $ea = fossBillingOrderTs($orders[$a]['expires_at'] ?? null) ?? 0;
+            $eb = fossBillingOrderTs($orders[$b]['expires_at'] ?? null) ?? 0;
+
+            return $eb <=> $ea;
+        });
+        $winner = $orders[$indexes[0]];
+        $winnerId = (int) ($winner['id'] ?? 0);
+        $winnerProductId = (string) ($winner['product_id'] ?? '');
+        foreach (array_slice($indexes, 1) as $index) {
+            $order = $orders[$index];
+            $orderId = (int) ($order['id'] ?? 0);
+            // Order dengan product_id sama dengan pemenang = perpanjangan
+            // durasi — biarkan untuk digabung mergeDuplicateServiceOrders.
+            if ($orderId <= 0 || $orderId === $winnerId
+                || (string) ($order['product_id'] ?? '') === $winnerProductId) {
+                continue;
+            }
+            $cancelIds[$orderId] = $winnerId;
+        }
+    }
+
+    foreach ($cancelIds as $orderId => $winnerId) {
+        $cancel = callFossBillingAdmin('order/update', [
+            'id' => $orderId,
+            'status' => 'canceled',
+            'reason' => 'Konsolidasi paket storage: digabung ke order #' . $winnerId . ' (satu paket aktif per kategori)',
+        ]);
+        if (!fossBillingAdminWriteOk($cancel)) {
+            error_log('Storage reconcile gagal cancel order #' . $orderId . ' (client ' . $clientId . '): ' . json_encode($cancel));
+            unset($cancelIds[$orderId]);
+        }
+    }
+    if ($cancelIds === []) {
+        return $orders;
+    }
+
+    return array_values(array_filter($orders, static function ($order) use ($cancelIds): bool {
+        $id = (int) ($order['id'] ?? 0);
+
+        return $id <= 0 || !isset($cancelIds[$id]);
+    }));
+}
+
+// Panjang satu periode billing dalam detik. activated_at TIDAK di-reset oleh
+// renewFromOrder (hanya expires_at yang bergeser), jadi expires_at-activated_at
+// bisa mencakup >1 periode setelah renewal — prorata harus pakai panjang
+// periode, bukan selisih tanggal order.
+function storagePeriodSeconds(string $period): ?int
+{
+    if (!preg_match('/^(\d+)([DWMY])$/', strtoupper(trim($period)), $m)) {
+        return null;
+    }
+    $qty = (int) $m[1];
+    return match ($m[2]) {
+        'D' => $qty * 86400,
+        'W' => $qty * 7 * 86400,
+        'M' => $qty * 30 * 86400,
+        'Y' => $qty * 365 * 86400,
+        default => null,
+    };
+}
+
+// Sisa periode & fraksi untuk prorata: [expires_ts, total_seconds, remaining_seconds, days_remaining].
+function storageOrderProration(array $order): ?array
+{
+    $expiresTs = fossBillingOrderTs($order['expires_at'] ?? null);
+    $period = isset($order['period']) && is_string($order['period']) ? $order['period'] : null;
+    $total = $period !== null ? storagePeriodSeconds($period) : null;
+    if ($expiresTs === null || $total === null || $total <= 0) {
+        return null;
+    }
+    $remaining = $expiresTs - time();
+    if ($remaining <= 0) {
+        return null;
+    }
+
+    return [$expiresTs, $total, $remaining, (int) ceil($remaining / 86400)];
+}
+
+// Harga katalog target untuk periode order; fallback periode lain yang enabled.
+function storageTargetPrice(array $target, ?string $period): ?float
+{
+    $prices = $target['prices'] ?? [];
+    if (is_string($period) && isset($prices[$period]) && is_numeric($prices[$period])) {
+        return (float) $prices[$period];
+    }
+    foreach (['30D', '1M', '1Y'] as $fallback) {
+        if (isset($prices[$fallback]) && is_numeric($prices[$fallback])) {
+            return (float) $prices[$fallback];
+        }
+    }
+
+    return null;
+}
+
+// Payload order/update untuk tukar paket storage: product_id/title saja tidak
+// cukup — renewal invoice memakai order.price, jadi harga periode produk baru
+// harus ikut ditulis agar perpanjangan menagih paket yang benar.
+function storageOrderUpdatePayload(array $order, array $product): array
+{
+    $payload = [
+        'id' => (int) ($order['id'] ?? 0),
+        'product_id' => (int) ($product['product_id'] ?? 0),
+    ];
+    if (($product['title'] ?? '') !== '') {
+        $payload['title'] = (string) $product['title'];
+    }
+    $period = isset($order['period']) && is_string($order['period']) ? $order['period'] : null;
+    $price = storageTargetPrice($product, $period);
+    if ($price !== null) {
+        $payload['price'] = $price;
+    }
+
+    return $payload;
+}
+
+// Harga target untuk periode order beserta periode yang benar-benar dipakai
+// (bisa fallback). Return [price, period_seconds, period_code] atau null.
+function storageTargetPricePeriod(array $target, ?string $period): ?array
+{
+    $prices = is_array($target['prices'] ?? null) ? $target['prices'] : [];
+    $candidates = [];
+    if (is_string($period) && $period !== '') {
+        $candidates[] = $period;
+    }
+    foreach (['30D', '1M', '1Y'] as $fallback) {
+        $candidates[] = $fallback;
+    }
+    foreach ($candidates as $candidate) {
+        if (!isset($prices[$candidate]) || !is_numeric($prices[$candidate])) {
+            continue;
+        }
+        $seconds = storagePeriodSeconds($candidate);
+        if ($seconds !== null && $seconds > 0) {
+            return [(float) $prices[$candidate], $seconds, $candidate];
+        }
+    }
+
+    return null;
+}
+
+// Harga yang benar-benar dibayar order; fallback harga katalog produk saat
+// ini untuk periode order (untuk order lama yang price-nya kosong).
+function storageOrderPaidPrice(array $order, ?string $period): float
+{
+    if (isset($order['price']) && is_numeric($order['price']) && (float) $order['price'] > 0) {
+        return (float) $order['price'];
+    }
+    $productId = isset($order['product_id']) ? (string) $order['product_id'] : '';
+    $fromProduct = $productId !== '' ? (storageCatalog()[$productId] ?? null) : null;
+    $fallback = is_array($fromProduct) ? storageTargetPrice($fromProduct, $period) : null;
+
+    return $fallback !== null ? $fallback : 0.0;
+}
+
+// Bonus durasi tukar paket: nilai sisa periode paket lama
+// (order.price × sisa/periode) dikonversi ke detik paket baru berdasarkan
+// harga per-detik target. Return [bonus_seconds, period_seconds] atau null.
+// Dipakai untuk expires_at baru = now + period_seconds + bonus_seconds.
+function storageBonusSeconds(array $order, array $target): ?array
+{
+    $period = isset($order['period']) && is_string($order['period']) ? $order['period'] : null;
+    $priceInfo = storageTargetPricePeriod($target, $period);
+    $pro = storageOrderProration($order);
+    if ($priceInfo === null || $pro === null) {
+        return null;
+    }
+    [$targetPrice, $targetSeconds] = $priceInfo;
+    if ($targetPrice <= 0) {
+        return null;
+    }
+    $paidPrice = storageOrderPaidPrice($order, $period);
+    if ($paidPrice <= 0) {
+        return null;
+    }
+    [, $total, $remaining] = $pro;
+    $creditValue = $paidPrice * ($remaining / $total);
+    $bonus = (int) round($creditValue * $targetSeconds / $targetPrice);
+
+    return [$bonus, $targetSeconds];
+}
+
+// expires_at untuk order setelah tukar paket berbayar: periode paket baru
+// penuh + bonus konversi sisa paket lama, dihitung dari saat aktivasi.
+function storageChangeExpiresAt(array $order, array $target): ?string
+{
+    $bonusInfo = storageBonusSeconds($order, $target);
+    if ($bonusInfo === null) {
+        return null;
+    }
+    [$bonus, $periodSeconds] = $bonusInfo;
+
+    return date('Y-m-d H:i:s', time() + $periodSeconds + $bonus);
+}
+
+// Terapkan upgrade yang invoice-nya sudah lunas: tukar product_id order ke
+// produk target (expires_at tetap → siklus tagihan mengikuti tanggal awal).
+function applyPaidStorageUpgrades(int $clientId, array $orders): array
+{
+    $changes = loadStorageChanges($clientId);
+    $pending = $changes['upgrades'] ?? [];
+    if ($pending === []) {
+        return $orders;
+    }
+
+    $orderIndex = [];
+    foreach ($orders as $i => $order) {
+        if (!is_array($order) || !isset($order['id'])) {
+            continue;
+        }
+        // Order batal/non-aktif dianggap hilang — pending upgrade dibuang.
+        $status = strtolower((string) ($order['status'] ?? ''));
+        if (in_array($status, ['canceled', 'cancelled'], true)) {
+            continue;
+        }
+        $orderIndex[(string) $order['id']] = $i;
+    }
+
+    $dirty = false;
+    $remainingPending = [];
+    foreach ($pending as $entry) {
+        if (!is_array($entry)) {
+            continue;
+        }
+        $orderId = (string) ($entry['order_id'] ?? '');
+        $invoiceId = (int) ($entry['invoice_id'] ?? 0);
+        $toProductId = (string) ($entry['to_product_id'] ?? '');
+        if ($orderId === '' || $invoiceId <= 0 || $toProductId === '') {
+            continue;
+        }
+        if (!isset($orderIndex[$orderId])) {
+            // Order hilang/dibatalkan → buang pending.
+            $dirty = true;
+            continue;
+        }
+        $invoice = callFossBillingAdmin('invoice/get', ['id' => $invoiceId]);
+        $status = strtolower((string) ($invoice['result']['status'] ?? ''));
+        if ($status === 'paid') {
+            $target = storageCatalog()[$toProductId] ?? null;
+            $orderRow = $orders[$orderIndex[$orderId]];
+            $payload = is_array($target)
+                ? storageOrderUpdatePayload($orderRow, $target)
+                : ['id' => (int) $orderId, 'product_id' => (int) $toProductId];
+            // Periode paket baru = periode penuh + bonus konversi sisa paket
+            // lama, mulai dari saat invoice lunas.
+            $newExpiresAt = is_array($target) ? storageChangeExpiresAt($orderRow, $target) : null;
+            if ($newExpiresAt !== null) {
+                $payload['expires_at'] = $newExpiresAt;
+            }
+            $update = callFossBillingAdmin('order/update', $payload);
+            if (fossBillingAdminWriteOk($update)) {
+                $idx = $orderIndex[$orderId];
+                $orders[$idx]['product_id'] = $toProductId;
+                if (isset($payload['title'])) {
+                    $orders[$idx]['title'] = $payload['title'];
+                }
+                if (isset($payload['price'])) {
+                    $orders[$idx]['price'] = $payload['price'];
+                }
+                if (isset($payload['expires_at'])) {
+                    $orders[$idx]['expires_at'] = $payload['expires_at'];
+                }
+                // Upgrade membatalkan downgrade terjadwal untuk order yang sama.
+                $changes['downgrades'] = array_values(array_filter(
+                    is_array($changes['downgrades'] ?? null) ? $changes['downgrades'] : [],
+                    static fn ($e) => !is_array($e) || (string) ($e['order_id'] ?? '') !== $orderId
+                ));
+                $dirty = true;
+                continue;
+            }
+            error_log('Storage upgrade apply gagal order #' . $orderId . ': ' . json_encode($update));
+        } elseif (in_array($status, ['canceled', 'cancelled', 'refunded'], true)) {
+            $dirty = true;
+            continue;
+        }
+        $remainingPending[] = $entry;
+    }
+
+    if ($dirty) {
+        $changes['upgrades'] = $remainingPending;
+        saveStorageChanges($clientId, $changes);
+    }
+
+    return $orders;
+}
+
+// ---- Perpanjangan layanan (perpanjang manual 1/3/6/12 bulan) ----
+
+// Harga bulanan paket: periode '1M' atau '30D' yang enabled di pricing
+// recurrent produk. Return null bila produk tidak punya harga bulanan.
+function renewalMonthlyPrice(array $order): ?float
+{
+    $productId = isset($order['product_id']) ? (string) $order['product_id'] : '';
+    $fbProduct = $productId !== '' ? (fossProductConfigs()[$productId] ?? null) : null;
+    $recurrent = is_array($fbProduct) && is_array($fbProduct['pricing']['recurrent'] ?? null)
+        ? $fbProduct['pricing']['recurrent'] : [];
+    foreach (['1M', '30D'] as $code) {
+        $info = $recurrent[$code] ?? null;
+        if (is_array($info) && ($info['enabled'] ?? false) === true && is_numeric($info['price'] ?? null)) {
+            return (float) $info['price'];
+        }
+    }
+
+    return null;
+}
+
+// Opsi perpanjangan: 1/3/6/12 bulan @ 30 hari/bulan, harga = bulan × bulanan.
+function renewalMonthOptions(float $monthlyPrice): array
+{
+    $options = [];
+    foreach ([1, 3, 6, 12] as $months) {
+        $options[] = [
+            'months' => $months,
+            'days' => $months * 30,
+            'price' => (int) round($monthlyPrice * $months),
+        ];
+    }
+
+    return $options;
+}
+
+// Terapkan perpanjangan yang invoice-nya sudah lunas: expires_at order
+// diperpanjang N×30 hari dari titik akhir masa aktif (atau sekarang bila
+// sudah kedaluwarsa). order.price tidak diubah — tagihan renewal reguler
+// tetap mengikuti periode paket.
+function applyPaidRenewals(int $clientId, array $orders): array
+{
+    $changes = loadStorageChanges($clientId);
+    $pending = $changes['renewals'] ?? [];
+    if ($pending === []) {
+        return $orders;
+    }
+
+    $orderIndex = [];
+    foreach ($orders as $i => $order) {
+        if (!is_array($order) || !isset($order['id'])) {
+            continue;
+        }
+        $status = strtolower((string) ($order['status'] ?? ''));
+        if (in_array($status, ['canceled', 'cancelled'], true)) {
+            continue;
+        }
+        $orderIndex[(string) $order['id']] = $i;
+    }
+
+    $dirty = false;
+    $remainingPending = [];
+    foreach ($pending as $entry) {
+        if (!is_array($entry)) {
+            continue;
+        }
+        $orderId = (string) ($entry['order_id'] ?? '');
+        $invoiceId = (int) ($entry['invoice_id'] ?? 0);
+        $months = (int) ($entry['months'] ?? 0);
+        if ($orderId === '' || $invoiceId <= 0 || $months <= 0) {
+            continue;
+        }
+        if (!isset($orderIndex[$orderId])) {
+            $dirty = true;
+            continue;
+        }
+        $invoice = callFossBillingAdmin('invoice/get', ['id' => $invoiceId]);
+        $status = strtolower((string) ($invoice['result']['status'] ?? ''));
+        if ($status === 'paid') {
+            $orderRow = $orders[$orderIndex[$orderId]];
+            $expiresTs = fossBillingOrderTs($orderRow['expires_at'] ?? null);
+            if ($expiresTs === null) {
+                // Order lifetime tidak punya masa aktif untuk diperpanjang.
+                $dirty = true;
+                continue;
+            }
+            $newExpiresTs = max(time(), $expiresTs) + $months * 30 * 86400;
+            $newExpiresAt = date('Y-m-d H:i:s', $newExpiresTs);
+            $update = callFossBillingAdmin('order/update', [
+                'id' => (int) $orderId,
+                'expires_at' => $newExpiresAt,
+            ]);
+            if (fossBillingAdminWriteOk($update)) {
+                $idx = $orderIndex[$orderId];
+                $orders[$idx]['expires_at'] = $newExpiresAt;
+                $dirty = true;
+                continue;
+            }
+            error_log('Renewal apply gagal order #' . $orderId . ': ' . json_encode($update));
+        } elseif (in_array($status, ['canceled', 'cancelled', 'refunded'], true)) {
+            $dirty = true;
+            continue;
+        }
+        $remainingPending[] = $entry;
+    }
+
+    if ($dirty) {
+        $changes['renewals'] = $remainingPending;
+        saveStorageChanges($clientId, $changes);
+    }
+
+    return $orders;
+}
+
+// Buang record downgrade yang effective_at-nya sudah lewat atau order-nya
+// sudah tidak aktif — dipanggil agar store tidak menumpuk.
+function pruneStorageChanges(int $clientId, array $orders): void
+{
+    $changes = loadStorageChanges($clientId);
+    if (($changes['upgrades'] ?? []) === [] && ($changes['downgrades'] ?? []) === [] && ($changes['renewals'] ?? []) === []) {
+        return;
+    }
+    $activeIds = [];
+    foreach ($orders as $order) {
+        if (is_array($order) && isset($order['id'])) {
+            $activeIds[(string) $order['id']] = true;
+        }
+    }
+    $now = time();
+    $dirty = false;
+    foreach (['upgrades', 'downgrades', 'renewals'] as $kind) {
+        $kept = [];
+        foreach ($changes[$kind] ?? [] as $entry) {
+            if (!is_array($entry)) {
+                $dirty = true;
+                continue;
+            }
+            $orderId = (string) ($entry['order_id'] ?? '');
+            if ($orderId === '' || !isset($activeIds[$orderId])) {
+                $dirty = true;
+                continue;
+            }
+            if ($kind === 'downgrades') {
+                $effectiveAt = isset($entry['effective_at']) && is_string($entry['effective_at'])
+                    ? strtotime($entry['effective_at']) : null;
+                if ($effectiveAt !== null && $effectiveAt <= $now) {
+                    $dirty = true;
+                    continue;
+                }
+            }
+            $kept[] = $entry;
+        }
+        if (count($kept) !== count($changes[$kind] ?? [])) {
+            $changes[$kind] = $kept;
+        }
+    }
+    if ($dirty) {
+        saveStorageChanges($clientId, $changes);
+    }
+}
+
+if ($action === 'renew-options' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+    if (empty($_SESSION['fossbilling_authenticated'])) {
+        respond(['error' => 'Sesi akun tidak valid. Silakan masuk kembali.'], 401);
+    }
+
+    $orderId = isset($_GET['order_id']) ? (string) $_GET['order_id'] : '';
+    if (preg_match('/^[0-9]{1,18}$/', $orderId) !== 1) {
+        respond(['error' => 'Parameter tidak valid.'], 422);
+    }
+
+    try {
+        $clientId = currentFossClientId();
+        $orders = applyPaidRenewals($clientId, clientOrderRows());
+        $order = null;
+        foreach ($orders as $candidate) {
+            if (is_array($candidate) && (string) ($candidate['id'] ?? '') === $orderId) {
+                $order = $candidate;
+                break;
+            }
+        }
+        $status = is_array($order) ? strtolower((string) ($order['status'] ?? '')) : '';
+        if (!is_array($order) || !in_array($status, ['active', 'paid'], true)) {
+            respond(['error' => 'Layanan tidak ditemukan atau tidak aktif.'], 404);
+        }
+        $monthly = renewalMonthlyPrice($order);
+        if ($monthly === null || $monthly <= 0) {
+            respond(['error' => 'Harga paket tidak tersedia untuk perpanjangan.'], 422);
+        }
+        if (fossBillingOrderTs($order['expires_at'] ?? null) === null) {
+            respond(['error' => 'Layanan ini tidak memiliki masa aktif yang dapat diperpanjang.'], 422);
+        }
+
+        $pending = null;
+        foreach (loadStorageChanges($clientId)['renewals'] as $entry) {
+            if (is_array($entry) && (string) ($entry['order_id'] ?? '') === $orderId) {
+                $pending = [
+                    'invoice_id' => isset($entry['invoice_id']) ? (int) $entry['invoice_id'] : null,
+                    'months' => isset($entry['months']) ? (int) $entry['months'] : null,
+                ];
+                break;
+            }
+        }
+
+        respond([
+            'order_id' => $orderId,
+            'title' => $order['title'] ?? null,
+            'expires_at' => $order['expires_at'] ?? null,
+            'monthly_price' => $monthly,
+            'options' => renewalMonthOptions($monthly),
+            'pending' => $pending,
+        ]);
+    } catch (Throwable $error) {
+        error_log('renew-options error: ' . $error->getMessage());
+        respond(['error' => 'Gagal memuat opsi perpanjangan. Coba lagi nanti.'], 502);
+    }
+}
+
+if ($action === 'storage-options' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+    if (empty($_SESSION['fossbilling_authenticated'])) {
+        respond(['error' => 'Sesi akun tidak valid. Silakan masuk kembali.'], 401);
+    }
+
+    try {
+        $orders = activeStorageOrderRows(clientOrderRows());
+        $changes = loadStorageChanges(currentFossClientId());
+        // Order dengan downgrade pending masih menikmati kuota produk lama —
+        // options harus dihitung dari kuota efektif (produk dari), bukan
+        // product_id order yang sudah tertukar.
+        $orders = applyStorageDowngradeOverrides($orders, $changes);
+        $pendingUpgrades = [];
+        foreach ($changes['upgrades'] as $entry) {
+            if (is_array($entry) && isset($entry['order_id'])) {
+                $pendingUpgrades[(string) $entry['order_id']] = $entry;
+            }
+        }
+        $pendingDowngrades = [];
+        foreach ($changes['downgrades'] as $entry) {
+            if (is_array($entry) && isset($entry['order_id'])) {
+                $pendingDowngrades[(string) $entry['order_id']] = $entry;
+            }
+        }
+
+        $result = [];
+        foreach ($orders as $order) {
+            $info = $order['_storage_info'];
+            $orderId = (string) $order['id'];
+            $sourceSlug = (string) ($info['source_slug'] ?? '');
+            $currentQuota = (int) ($info['quota_bytes'] ?? 0);
+            if ($sourceSlug === '' || $currentQuota <= 0) {
+                continue;
+            }
+
+            $options = [];
+            $orderPeriod = isset($order['period']) && is_string($order['period']) ? $order['period'] : null;
+            foreach (storageTierOptions($sourceSlug, $currentQuota) as $sibling) {
+                $isUpgrade = $sibling['quota_bytes'] > $currentQuota;
+                $options[] = [
+                    'direction' => $isUpgrade ? 'upgrade' : 'downgrade',
+                    'product_id' => $sibling['product_id'],
+                    'title' => $sibling['title'],
+                    'quota' => $sibling['quota'],
+                    // Harga penuh periode order — ditagihkan apa adanya.
+                    'period_price' => storageTargetPrice($sibling, $orderPeriod),
+                ];
+            }
+
+            $result[] = [
+                'order_id' => $orderId,
+                'title' => $order['title'] ?? null,
+                'status' => $order['status'] ?? null,
+                'period' => $order['period'] ?? null,
+                'expires_at' => $order['expires_at'] ?? null,
+                'quota' => $info['quota'] ?? null,
+                'quota_bytes' => $currentQuota,
+                'pending_upgrade' => $pendingUpgrades[$orderId] ?? null,
+                'pending_downgrade' => $pendingDowngrades[$orderId] ?? null,
+                'options' => $options,
+            ];
+        }
+
+        respond(['orders' => $result]);
+    } catch (DomainException $error) {
+        if ($error->getCode() === 401) {
+            $_SESSION = [];
+        }
+        respond(['error' => $error->getMessage()], $error->getCode() ?: 422);
+    } catch (Throwable $error) {
+        error_log('FossBilling storage-options error: ' . $error->getMessage());
+        respond(['error' => 'Opsi perubahan paket tidak dapat dimuat. Coba lagi nanti.'], 502);
+    }
+}
+
 if ($action === 'services' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     if (empty($_SESSION['fossbilling_authenticated'])) {
         respond(['error' => 'Sesi akun tidak valid. Silakan masuk kembali.'], 401);
@@ -2596,6 +3718,19 @@ if ($action === 'services' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $list = $response['result']['list'] ?? null;
         if (!is_array($list)) {
             throw new RuntimeException('FossBilling returned an invalid order list.');
+        }
+
+        // Terapkan upgrade storage yang invoice-nya sudah lunas sebelum
+        // order dinormalisasi — product_id harus baru saat storageProductInfo
+        // dihitung di bawah.
+        try {
+            $list = reconcileDuplicateStorageOrders(
+                applyPaidRenewals(currentFossClientId(),
+                    applyPaidStorageUpgrades(currentFossClientId(), $list)),
+                currentFossClientId()
+            );
+        } catch (Throwable $error) {
+            error_log('Storage reconcile error: ' . $error->getMessage());
         }
 
         $orders = [];
@@ -2661,48 +3796,34 @@ if ($action === 'services' && $_SERVER['REQUEST_METHOD'] === 'GET') {
             ];
         }
 
+        try {
+            pruneStorageChanges(currentFossClientId(), $orders);
+        } catch (Throwable $error) {
+            error_log('Storage change prune error: ' . $error->getMessage());
+        }
+
         $orders = mergeDuplicateServiceOrders($orders);
 
-        $activeForStorage = array_values(array_filter($orders, static function (array $order): bool {
-            if (!in_array($order['status'], ['active', 'paid'], true)) {
-                return false;
-            }
-            $expiresAt = $order['expires_at'] ?? null;
-            return !is_string($expiresAt) || $expiresAt === '' || strtotime($expiresAt) > time();
-        }));
         try {
-            writeNextcloudMountSpec($orders);
+            writeFilebrowserStorageSpec($orders);
         } catch (Throwable $error) {
-            error_log('Nextcloud mount spec error: ' . $error->getMessage());
+            error_log('FileBrowser storage spec error: ' . $error->getMessage());
         }
-        $storageSummary = null;
-        try {
-            $storageSummary = nextcloudSyncClientStorage($activeForStorage);
-        } catch (Throwable $error) {
-            error_log('Nextcloud storage sync error: ' . $error->getMessage());
-        }
+        $storageSummary = filebrowserStorageState();
 
-        // Usage per bucket diisi provisioning cron (storage/usage.json).
-        // Key: provider|bucket — bucket = '{bucket_base}-{clientId}'.
-        $usageFile = dirname(__DIR__, 2) . '/storage/usage.json';
-        $usageRaw = is_file($usageFile) ? json_decode((string) @file_get_contents($usageFile), true) : null;
-        $usageMap = is_array($usageRaw['usage'] ?? null) ? $usageRaw['usage'] : [];
-        $usageUser = 'fb_' . currentFossClientId();
+        // Usage per scope diisi filebrowser-storage-sync.sh
+        // (storage/filebrowser-state/<client_id>.json).
+        $fbQuotas = is_array($storageSummary['quotas'] ?? null) ? $storageSummary['quotas'] : [];
         foreach ($orders as &$order) {
             $info = $order['storage'] ?? null;
-            if (!is_array($info)) {
+            if (!is_array($info) || !is_string($info['scope'] ?? null)) {
                 continue;
             }
-            $bucketBase = is_string($info['bucket'] ?? null) && $info['bucket'] !== ''
-                ? $info['bucket'] : ($info['group'] ?? '');
-            if ($bucketBase === '') {
-                continue;
-            }
-            $usageKey = (is_string($info['provider'] ?? null) && $info['provider'] !== '' ? $info['provider'] : 'default')
-                . '|' . $bucketBase . '-' . currentFossClientId();
-            $used = $usageMap[$usageUser][$usageKey] ?? null;
-            if (is_int($used) || (is_string($used) && ctype_digit($used))) {
-                $order['storage']['used_bytes'] = (int) $used;
+            $fbKey = filebrowserQuotaKey(currentFossClientId(), (string) ($info['source_slug'] ?? ''));
+            $quota = $fbQuotas[$fbKey] ?? null;
+            if (is_array($quota) && isset($quota['used_bytes'])
+                && (is_int($quota['used_bytes']) || (is_string($quota['used_bytes']) && ctype_digit($quota['used_bytes'])))) {
+                $order['storage']['used_bytes'] = (int) $quota['used_bytes'];
             }
         }
         unset($order);
@@ -2772,25 +3893,17 @@ if ($action === 'storage-refresh' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     $errors = 0;
     foreach ($ordersByClient as $cid => $clientOrders) {
         try {
-            writeNextcloudMountSpec($clientOrders, $cid);
+            $clientOrders = reconcileDuplicateStorageOrders(
+                applyPaidRenewals($cid, applyPaidStorageUpgrades($cid, $clientOrders)),
+                $cid
+            );
+            pruneStorageChanges($cid, $clientOrders);
+            writeFilebrowserStorageSpec($clientOrders, $cid);
+            $processed++;
         } catch (Throwable $error) {
             $errors++;
             error_log('storage-refresh spec error client ' . $cid . ': ' . $error->getMessage());
         }
-        $activeForStorage = array_values(array_filter($clientOrders, static function (array $order): bool {
-            if (!in_array(strtolower((string) ($order['status'] ?? '')), ['active', 'paid'], true)) {
-                return false;
-            }
-            $expiresAt = $order['expires_at'] ?? null;
-            return !is_string($expiresAt) || $expiresAt === '' || strtotime($expiresAt) > time();
-        }));
-        try {
-            nextcloudSyncClientStorage($activeForStorage, $cid);
-        } catch (Throwable $error) {
-            $errors++;
-            error_log('storage-refresh sync error client ' . $cid . ': ' . $error->getMessage());
-        }
-        $processed++;
     }
 
     respond([
@@ -3527,7 +4640,7 @@ if ($action === 'google-bridge' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     exit;
 }
 
-if (!in_array($action, ['login', 'create', 'logout', 'profile-update', 'password-change', 'ticket-create', 'ticket-reply', 'ticket-close', 'storage-url', 'notification-state', 'cart-add', 'cart-remove', 'checkout', 'checkout-balance', 'pay-invoice', 'wallet-topup', 'pay-invoice-balance', 'payment-cancel', 'email-resend', 'email-delete', 'google-bridge-confirm'], true)
+if (!in_array($action, ['login', 'create', 'logout', 'profile-update', 'password-change', 'ticket-create', 'ticket-reply', 'ticket-close', 'storage-url', 'notification-state', 'cart-add', 'cart-remove', 'checkout', 'checkout-balance', 'pay-invoice', 'wallet-topup', 'pay-invoice-balance', 'payment-cancel', 'email-resend', 'email-delete', 'google-bridge-confirm', 'storage-upgrade', 'storage-downgrade', 'storage-change-cancel', 'renew-pay'], true)
     || $_SERVER['REQUEST_METHOD'] !== 'POST') {
     respond(['error' => 'Permintaan tidak valid.'], 405);
 }
@@ -3536,7 +4649,7 @@ if (!csrfIsValid()) {
     respond(['error' => 'Sesi kedaluwarsa. Muat ulang halaman lalu coba lagi.'], 403);
 }
 
-if (in_array($action, ['logout', 'profile-update', 'password-change', 'ticket-create', 'ticket-reply', 'ticket-close', 'storage-url', 'notification-state', 'cart-add', 'cart-remove', 'checkout', 'checkout-balance', 'pay-invoice', 'wallet-topup', 'pay-invoice-balance', 'payment-cancel', 'email-resend', 'email-delete'], true)
+if (in_array($action, ['logout', 'profile-update', 'password-change', 'ticket-create', 'ticket-reply', 'ticket-close', 'storage-url', 'notification-state', 'cart-add', 'cart-remove', 'checkout', 'checkout-balance', 'pay-invoice', 'wallet-topup', 'pay-invoice-balance', 'payment-cancel', 'email-resend', 'email-delete', 'storage-upgrade', 'storage-downgrade', 'storage-change-cancel', 'renew-pay'], true)
     && empty($_SESSION['fossbilling_authenticated'])) {
     respond(['error' => 'Sesi akun tidak valid. Silakan masuk kembali.'], 401);
 }
@@ -3661,13 +4774,24 @@ try {
         $replace = is_array($input) ? ($input['replace'] ?? false) : false;
         if (!is_array($input) || array_diff(array_keys($input), ['product_id', 'period', 'replace']) !== []
             || !is_string($productId) || preg_match('/^[0-9]{1,18}$/', $productId) !== 1
-            || !is_string($period) || !in_array($period, ['1M', '1Y'], true)
+            || !is_string($period) || !in_array($period, ['1M', '1Y', '30D'], true)
             || !is_bool($replace)) {
             respond(['error' => 'Produk atau periode tidak valid.'], 422);
         }
 
         // Produk yang sama dengan periode berbeda saling menggantikan, bukan menumpuk.
         $current = cartResponse(callFossBillingClient('cart/get', [], 'guest'));
+
+        // Satu kategori storage (source_slug sama) hanya boleh punya satu order
+        // aktif: paket berbeda harus lewat ubah paket, bukan order baru.
+        $storageConflict = storagePurchaseConflict(currentFossClientId(), $productId, $current['items']);
+        if ($storageConflict !== null) {
+            respond([
+                'error' => storagePurchaseConflictMessage($storageConflict),
+                'storage_change' => $storageConflict,
+            ], 409);
+        }
+
         $conflicts = [];
         foreach ($current['items'] as $item) {
             if ($item['product_id'] === $productId && $item['period'] !== $period) {
@@ -3760,6 +4884,299 @@ try {
         respond(['result' => $cancelled['data'] ?? true, 'invoice_cancelled' => $invoiceCancelled, 'error' => null]);
     }
 
+    // --- Upgrade/downgrade paket storage ---
+    // Body: {"order_id": "123", "target_product_id": "45"}
+
+    // Tukar paket storage (upgrade MAUPUN downgrade): client membayar harga
+    // PENUH paket tujuan untuk periode order yang sama. Setelah invoice lunas,
+    // order ditukar ke produk baru dan expires_at = now + periode penuh paket
+    // baru + bonus konversi nilai sisa periode lama (storageChangeExpiresAt).
+    // Body: {"order_id": "123", "target_product_id": "45"}
+    if ($action === 'storage-upgrade' || $action === 'storage-downgrade') {
+        $rawBody = file_get_contents('php://input');
+        if ($rawBody === false || strlen($rawBody) > 4096) {
+            respond(['error' => 'Permintaan tidak valid.'], 413);
+        }
+        $input = json_decode($rawBody, true, 16, JSON_THROW_ON_ERROR);
+        $orderId = is_array($input) ? ($input['order_id'] ?? null) : null;
+        $targetProductId = is_array($input) ? ($input['target_product_id'] ?? null) : null;
+        if ((!is_string($orderId) && !is_int($orderId)) || preg_match('/^[0-9]{1,18}$/', (string) $orderId) !== 1
+            || (!is_string($targetProductId) && !is_int($targetProductId)) || preg_match('/^[0-9]{1,18}$/', (string) $targetProductId) !== 1) {
+            respond(['error' => 'Parameter tidak valid.'], 422);
+        }
+        $orderId = (string) $orderId;
+        $targetProductId = (string) $targetProductId;
+
+        $clientId = currentFossClientId();
+        if ($clientId <= 0) {
+            respond(['error' => 'Sesi akun tidak valid. Silakan masuk kembali.'], 401);
+        }
+
+        // Muat changes SETELAH applyPaidStorageUpgrades — apply bisa menulis
+        // store (upgrade lunas dibersihkan), jadi load sebelumnya akan stale.
+        $orderRows = activeStorageOrderRows(applyPaidStorageUpgrades($clientId, clientOrderRows()));
+        $changes = loadStorageChanges($clientId);
+        $orderRows = applyStorageDowngradeOverrides($orderRows, $changes);
+        $order = null;
+        foreach ($orderRows as $candidate) {
+            if ((string) ($candidate['id'] ?? '') === $orderId) {
+                $order = $candidate;
+                break;
+            }
+        }
+        if (!is_array($order)) {
+            respond(['error' => 'Order storage tidak ditemukan atau tidak aktif.'], 404);
+        }
+        $target = storageChangeTarget($order, $targetProductId);
+        if (!is_array($target)) {
+            respond(['error' => 'Paket tujuan tidak tersedia untuk order ini.'], 422);
+        }
+        $currentQuota = (int) ($order['_storage_info']['quota_bytes'] ?? 0);
+        $isUpgrade = $target['quota_bytes'] > $currentQuota;
+        if (($action === 'storage-upgrade') !== $isUpgrade) {
+            respond(['error' => 'Arah perubahan paket tidak sesuai.', 'hint' => $isUpgrade ? 'upgrade' : 'downgrade'], 422);
+        }
+        $pendingUpgrades = is_array($changes['upgrades'] ?? null) ? $changes['upgrades'] : [];
+
+        foreach ($pendingUpgrades as $entry) {
+            if (is_array($entry) && (string) ($entry['order_id'] ?? '') === $orderId) {
+                respond([
+                    'error' => 'Masih ada tagihan perubahan paket yang belum dibayar untuk paket ini.',
+                    'invoice_id' => isset($entry['invoice_id']) ? (int) $entry['invoice_id'] : null,
+                ], 409);
+            }
+        }
+
+        // Harga tagihan = harga PENUH paket tujuan untuk periode order ini.
+        $orderPeriod = isset($order['period']) && is_string($order['period']) ? $order['period'] : null;
+        $charge = storageTargetPrice($target, $orderPeriod);
+        if ($charge === null) {
+            respond(['error' => 'Harga paket tujuan tidak tersedia untuk periode order ini.'], 422);
+        }
+        $charge = (int) round($charge);
+
+        $fromTitle = (string) ($order['title'] ?? '');
+        $fromProductId = isset($order['product_id']) ? (string) $order['product_id'] : '';
+        $directionLabel = $isUpgrade ? 'Upgrade' : 'Downgrade';
+
+        // Harga nol → langsung terapkan swap (tanpa invoice).
+        if ($charge <= 0) {
+            $payload = storageOrderUpdatePayload($order, $target);
+            $newExpiresAt = storageChangeExpiresAt($order, $target);
+            if ($newExpiresAt !== null) {
+                $payload['expires_at'] = $newExpiresAt;
+            }
+            $update = callFossBillingAdmin('order/update', $payload);
+            if (!fossBillingAdminWriteOk($update)) {
+                respond(['error' => 'Gagal mengubah paket. Coba lagi nanti.'], 502);
+            }
+            // Perubahan langsung juga membatalkan downgrade terjadwal (legacy).
+            $changes['downgrades'] = array_values(array_filter(
+                is_array($changes['downgrades'] ?? null) ? $changes['downgrades'] : [],
+                static fn ($e) => !is_array($e) || (string) ($e['order_id'] ?? '') !== $orderId
+            ));
+            saveStorageChanges($clientId, $changes);
+            respond(['result' => true, 'applied' => true, 'charge' => 0]);
+        }
+
+        $invoiceTitle = $directionLabel . ' storage: ' . $fromTitle . ' → ' . $target['title']
+            . ' (' . $target['quota'] . ')';
+        $prepare = callFossBillingAdmin('invoice/prepare', [
+            'client_id' => $clientId,
+            'text_1' => 'Perubahan paket storage: ' . $target['title'] . ' (' . $target['quota'] . ').',
+            'items' => [[
+                'title' => $invoiceTitle,
+                'price' => $charge,
+                'quantity' => 1,
+                'taxed' => true,
+            ]],
+            'issue' => true,
+        ]);
+        $invoiceId = $prepare['result'] ?? null;
+        if (!is_int($invoiceId) && !(is_string($invoiceId) && ctype_digit($invoiceId))) {
+            error_log('Storage change invoice/prepare gagal: ' . json_encode($prepare));
+            respond(['error' => 'Gagal membuat tagihan perubahan paket. Coba lagi nanti.'], 502);
+        }
+        $invoiceId = (int) $invoiceId;
+
+        $pendingUpgrades[] = [
+            'order_id' => $orderId,
+            'invoice_id' => $invoiceId,
+            'from_product_id' => $fromProductId,
+            'to_product_id' => $targetProductId,
+            'charge' => $charge,
+            'created_at' => time(),
+        ];
+        $changes['upgrades'] = $pendingUpgrades;
+        saveStorageChanges($clientId, $changes);
+
+        respond([
+            'result' => true,
+            'invoice_id' => $invoiceId,
+            'charge' => $charge,
+            'target' => ['product_id' => $targetProductId, 'title' => $target['title'], 'quota' => $target['quota']],
+        ]);
+    }
+
+    // Perpanjangan layanan: tagih N bulan × harga bulanan paket, perpanjang
+    // expires_at setelah invoice lunas (applyPaidRenewals).
+    // Body: {"order_id": "123", "months": 3}
+    if ($action === 'renew-pay') {
+        $rawBody = file_get_contents('php://input');
+        if ($rawBody === false || strlen($rawBody) > 4096) {
+            respond(['error' => 'Permintaan tidak valid.'], 413);
+        }
+        $input = json_decode($rawBody, true, 16, JSON_THROW_ON_ERROR);
+        $orderId = is_array($input) ? ($input['order_id'] ?? null) : null;
+        $months = is_array($input) ? ($input['months'] ?? null) : null;
+        if ((!is_string($orderId) && !is_int($orderId)) || preg_match('/^[0-9]{1,18}$/', (string) $orderId) !== 1
+            || !is_int($months) || !in_array($months, [1, 3, 6, 12], true)) {
+            respond(['error' => 'Parameter tidak valid.'], 422);
+        }
+        $orderId = (string) $orderId;
+
+        $clientId = currentFossClientId();
+        if ($clientId <= 0) {
+            respond(['error' => 'Sesi akun tidak valid. Silakan masuk kembali.'], 401);
+        }
+
+        // Muat changes SETELAH applyPaidRenewals — apply bisa membersihkan
+        // pending yang sudah lunas.
+        $orders = applyPaidRenewals($clientId, clientOrderRows());
+        $changes = loadStorageChanges($clientId);
+        $order = null;
+        foreach ($orders as $candidate) {
+            if (is_array($candidate) && (string) ($candidate['id'] ?? '') === $orderId) {
+                $order = $candidate;
+                break;
+            }
+        }
+        $status = is_array($order) ? strtolower((string) ($order['status'] ?? '')) : '';
+        if (!is_array($order) || !in_array($status, ['active', 'paid'], true)) {
+            respond(['error' => 'Layanan tidak ditemukan atau tidak aktif.'], 404);
+        }
+        $monthly = renewalMonthlyPrice($order);
+        if ($monthly === null || $monthly <= 0) {
+            respond(['error' => 'Harga paket tidak tersedia untuk perpanjangan.'], 422);
+        }
+        if (fossBillingOrderTs($order['expires_at'] ?? null) === null) {
+            respond(['error' => 'Layanan ini tidak memiliki masa aktif yang dapat diperpanjang.'], 422);
+        }
+
+        foreach ($changes['renewals'] as $entry) {
+            if (is_array($entry) && (string) ($entry['order_id'] ?? '') === $orderId) {
+                respond([
+                    'error' => 'Masih ada tagihan perpanjangan yang belum dibayar untuk layanan ini.',
+                    'invoice_id' => isset($entry['invoice_id']) ? (int) $entry['invoice_id'] : null,
+                ], 409);
+            }
+        }
+
+        $charge = (int) round($monthly * $months);
+        if ($charge <= 0) {
+            respond(['error' => 'Harga perpanjangan tidak valid.'], 422);
+        }
+
+        $prepare = callFossBillingAdmin('invoice/prepare', [
+            'client_id' => $clientId,
+            'text_1' => 'Perpanjangan ' . (string) ($order['title'] ?? 'layanan') . ' selama ' . $months . ' bulan.',
+            'items' => [[
+                'title' => 'Perpanjangan ' . (string) ($order['title'] ?? '') . ' — ' . $months . ' bulan',
+                'price' => $charge,
+                'quantity' => 1,
+                'taxed' => true,
+            ]],
+            'issue' => true,
+        ]);
+        $invoiceId = $prepare['result'] ?? null;
+        if (!is_int($invoiceId) && !(is_string($invoiceId) && ctype_digit($invoiceId))) {
+            error_log('Renewal invoice/prepare gagal: ' . json_encode($prepare));
+            respond(['error' => 'Gagal membuat tagihan perpanjangan. Coba lagi nanti.'], 502);
+        }
+        $invoiceId = (int) $invoiceId;
+
+        $pending = is_array($changes['renewals'] ?? null) ? $changes['renewals'] : [];
+        $pending[] = [
+            'order_id' => $orderId,
+            'invoice_id' => $invoiceId,
+            'months' => $months,
+            'charge' => $charge,
+            'created_at' => time(),
+        ];
+        $changes['renewals'] = $pending;
+        saveStorageChanges($clientId, $changes);
+
+        respond([
+            'result' => true,
+            'invoice_id' => $invoiceId,
+            'charge' => $charge,
+            'months' => $months,
+        ]);
+    }
+
+    if ($action === 'storage-change-cancel') {
+        $rawBody = file_get_contents('php://input');
+        if ($rawBody === false || strlen($rawBody) > 4096) {
+            respond(['error' => 'Permintaan tidak valid.'], 413);
+        }
+        $input = json_decode($rawBody, true, 16, JSON_THROW_ON_ERROR);
+        $orderId = is_array($input) ? ($input['order_id'] ?? null) : null;
+        $kind = is_array($input) ? ($input['kind'] ?? null) : null;
+        if ((!is_string($orderId) && !is_int($orderId)) || preg_match('/^[0-9]{1,18}$/', (string) $orderId) !== 1
+            || !in_array($kind, ['upgrade', 'downgrade', 'renewal'], true)) {
+            respond(['error' => 'Parameter tidak valid.'], 422);
+        }
+        $orderId = (string) $orderId;
+        $kindKey = $kind === 'downgrade' ? 'downgrades' : ($kind === 'renewal' ? 'renewals' : 'upgrades');
+
+        $clientId = currentFossClientId();
+        $changes = loadStorageChanges($clientId);
+        $entries = is_array($changes[$kindKey] ?? null) ? $changes[$kindKey] : [];
+        $found = null;
+        $kept = [];
+        foreach ($entries as $entry) {
+            if (is_array($entry) && (string) ($entry['order_id'] ?? '') === $orderId) {
+                $found = $entry;
+                continue;
+            }
+            $kept[] = $entry;
+        }
+        if (!is_array($found)) {
+            respond(['error' => 'Perubahan paket tidak ditemukan.'], 404);
+        }
+
+        if ($kind === 'upgrade' || $kind === 'renewal') {
+            $invoiceId = (int) ($found['invoice_id'] ?? 0);
+            if ($invoiceId > 0) {
+                cancelFossBillingInvoice($invoiceId, 'Tagihan dibatalkan oleh pelanggan');
+            }
+        } else {
+            // Kembalikan product_id + harga order ke paket semula.
+            $fromProductId = (string) ($found['from_product_id'] ?? '');
+            $fromProduct = storageCatalog()[$fromProductId] ?? null;
+            $period = $found['period'] ?? null;
+            if (!is_string($period)) {
+                foreach (clientOrderRows() as $row) {
+                    if (is_array($row) && (string) ($row['id'] ?? '') === $orderId) {
+                        $period = isset($row['period']) && is_string($row['period']) ? $row['period'] : null;
+                        break;
+                    }
+                }
+            }
+            $payload = is_array($fromProduct)
+                ? storageOrderUpdatePayload(['id' => $orderId, 'period' => $period], $fromProduct)
+                : ['id' => (int) $orderId];
+            if (!is_array($fromProduct) && $fromProductId !== '') {
+                $payload['product_id'] = (int) $fromProductId;
+            }
+            callFossBillingAdmin('order/update', $payload);
+        }
+
+        $changes[$kindKey] = $kept;
+        saveStorageChanges($clientId, $changes);
+        respond(['result' => true]);
+    }
+
     if ($action === 'checkout') {
         $rawBody = file_get_contents('php://input');
         $input = json_decode($rawBody === false ? '' : substr($rawBody, 0, 1024), true, 16, JSON_THROW_ON_ERROR);
@@ -3795,6 +5212,22 @@ try {
         $cart = cartResponse(callFossBillingClient('cart/get', [], 'guest'));
         if ($cart['items'] === []) {
             respond(['error' => 'Keranjang kosong.'], 422);
+        }
+
+        // Jaga-jaga: item storage yang konflik dengan order aktif (atau sesama
+        // item keranjang) tidak boleh sampai membuat order kedua.
+        foreach ($cart['items'] as $item) {
+            $itemProductId = isset($item['product_id']) ? (string) $item['product_id'] : '';
+            if ($itemProductId === '') {
+                continue;
+            }
+            $storageConflict = storagePurchaseConflict(currentFossClientId(), $itemProductId, $cart['items']);
+            if ($storageConflict !== null) {
+                respond([
+                    'error' => storagePurchaseConflictMessage($storageConflict),
+                    'storage_change' => $storageConflict,
+                ], 409);
+            }
         }
 
         $profile = callFossBillingClient('profile/get', [])['result'] ?? [];
@@ -4004,6 +5437,20 @@ try {
             respond(['error' => 'Keranjang masih kosong.'], 422);
         }
 
+        foreach ($cart['items'] as $item) {
+            $itemProductId = isset($item['product_id']) ? (string) $item['product_id'] : '';
+            if ($itemProductId === '') {
+                continue;
+            }
+            $storageConflict = storagePurchaseConflict(currentFossClientId(), $itemProductId, $cart['items']);
+            if ($storageConflict !== null) {
+                respond([
+                    'error' => storagePurchaseConflictMessage($storageConflict),
+                    'storage_change' => $storageConflict,
+                ], 409);
+            }
+        }
+
         $balance = callFossBillingClient('client/balance_get_total', [])['result'] ?? null;
         if (!is_numeric($balance) || (float) $balance < (float) $cart['total']) {
             respond(['error' => 'Saldo tidak mencukupi untuk total pesanan ini.'], 422);
@@ -4107,7 +5554,6 @@ try {
         $input = json_decode($rawBody === false ? '' : $rawBody, true, 16, JSON_THROW_ON_ERROR);
 
         $invoiceId = is_array($input) ? ($input['invoice_id'] ?? null) : null;
-        $password = is_array($input) ? ($input['password'] ?? null) : null;
 
         if (!is_string($invoiceId) && !is_int($invoiceId)) {
             respond(['error' => 'ID tagihan tidak valid.'], 422);
@@ -4115,9 +5561,6 @@ try {
         $invoiceId = (string) $invoiceId;
         if (preg_match('/^[0-9]{1,18}$/', $invoiceId) !== 1) {
             respond(['error' => 'ID tagihan tidak valid.'], 422);
-        }
-        if (!is_string($password) || $password === '' || strlen($password) > 200) {
-            respond(['error' => 'Masukkan password akun untuk konfirmasi.'], 422);
         }
 
         // Scope ke invoice unpaid milik sesi (sama seperti pay-invoice) — anti BOLA/IDOR.
@@ -4156,18 +5599,6 @@ try {
             if (is_array($line) && ($line['type'] ?? null) === 'deposit') {
                 respond(['error' => 'Tagihan penambahan saldo tidak dapat dibayar dengan saldo.'], 422);
             }
-        }
-
-        // Verifikasi password dengan login ulang ke FossBilling (guest scope,
-        // tidak mengganggu sesi yang sedang aktif).
-        $email = (string) ($_SESSION['fossbilling_client']['email'] ?? '');
-        if ($email === '') {
-            respond(['error' => 'Sesi akun tidak valid. Silakan masuk kembali.'], 401);
-        }
-        try {
-            callFossBilling(authBaseUrl(), 'login', ['email' => $email, 'password' => $password]);
-        } catch (DomainException $error) {
-            respond(['error' => 'Password salah. Periksa kembali password akun Anda.'], 401);
         }
 
         // Cek saldo cukup sebelum memotong.
@@ -4263,13 +5694,21 @@ try {
     }
 
     if ($action === 'storage-url') {
-        $result = callFossBillingClient('nextcloud/sso_url', []);
-        $url = $result['result']['url'] ?? null;
-        if (!is_string($url) || preg_match('#^https?://#', $url) !== 1) {
-            respond(['error' => 'Storage Area tidak tersedia saat ini.'], 502);
+        $config = filebrowserConfig();
+        $base = rtrim((string) ($config['url'] ?? ''), '/');
+        if ($base === '' || preg_match('#^https?://#', $base) !== 1) {
+            respond(['error' => 'Storage Area tidak tersedia saat ini.'], 503);
         }
-
-        respond(['result' => true, 'url' => $url, 'error' => null]);
+        $username = (string) ($_SESSION['fossbilling_client']['email'] ?? '');
+        if (!filter_var($username, FILTER_VALIDATE_EMAIL)) {
+            respond(['error' => 'Sesi akun tidak valid. Silakan masuk kembali.'], 401);
+        }
+        try {
+            $jwt = filebrowserMintJwt($username);
+        } catch (DomainException $error) {
+            respond(['error' => $error->getMessage()], $error->getCode() ?: 503);
+        }
+        respond(['result' => true, 'url' => $base . '/?jwt=' . rawurlencode($jwt), 'error' => null]);
     }
 
     if ($action === 'ticket-close') {

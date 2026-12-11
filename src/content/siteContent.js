@@ -29,6 +29,7 @@ export const siteContent = {
     users: 'pengguna',
     choose: 'Pilih paket',
     popular: 'Favorit banyak orang',
+    recommended: 'Direkomendasikan untukmu',
     loading: 'Memuat paket…',
     loadError: 'Paket belum bisa dimuat.',
     retry: 'Coba lagi',
@@ -167,6 +168,7 @@ export const siteContent = {
     users: 'users',
     choose: 'Choose plan',
     popular: 'Most popular',
+    recommended: 'Recommended for you',
     loading: 'Loading plans…',
     loadError: 'Plans could not be loaded.',
     retry: 'Try again',
@@ -336,17 +338,23 @@ export const siteMeta = {
 
 export const formatPriceParts = (amount, currency, language) => {
   const locale = language === 'id' ? 'id-ID' : 'en-GB'
+  const isIdr = currency === 'IDR'
   const truncate = (value, digits) => {
     const factor = 10 ** digits
     return Math.floor(value * factor + 1e-6) / factor
   }
   const number = (value, digits) =>
-    new Intl.NumberFormat(locale, { maximumFractionDigits: digits }).format(truncate(value, digits))
+    new Intl.NumberFormat(
+      locale,
+      isIdr
+        ? { maximumFractionDigits: digits }
+        : { minimumFractionDigits: digits, maximumFractionDigits: digits },
+    ).format(truncate(value, digits))
   const units = language === 'id' ? { k: 'rb-an', m: 'jt-an' } : { k: 'K+', m: 'M+' }
 
   if (amount >= 1_000_000) return { currency, value: number(amount / 1_000_000, 2), unit: units.m }
-  if (amount >= 1_000) return { currency, value: number(amount / 1_000, 0), unit: units.k }
-  return { currency, value: number(amount, 0), unit: '' }
+  if (amount >= 1_000) return { currency, value: number(amount / 1_000, isIdr ? 0 : 2), unit: units.k }
+  return { currency, value: number(amount, isIdr ? 0 : 2), unit: '' }
 }
 
 export const formatPrice = (amount, currency, language) => {

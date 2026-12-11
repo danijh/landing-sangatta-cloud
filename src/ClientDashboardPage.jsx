@@ -50,6 +50,7 @@ const dashboardMenuItems = [
   { id: 'orders', label: 'Order', icon: ShoppingCart },
   { id: 'support', label: 'Dukungan', icon: LifeBuoy },
   { id: 'services', label: 'Layanan', icon: PackagePlus },
+  { id: 'storage', label: 'Storage', icon: HardDrive },
   { id: 'invoices', label: 'Tagihan', icon: FileText },
   { id: 'emails', label: 'Email', icon: Mail },
   { id: 'wallet', label: 'Dompet', icon: Wallet },
@@ -234,18 +235,25 @@ function groupCartItems(items) {
 const isMacPlatform = typeof navigator !== 'undefined'
   && /mac|iphone|ipad/i.test(`${navigator.platform || ''} ${navigator.userAgent || ''}`)
 
-const periodLabels = { '1M': 'Bulanan', '1Y': 'Tahunan' }
+const periodLabels = { '1M': 'Bulanan', '30D': 'Bulanan', '1Y': 'Tahunan' }
+
+function servicePeriodParts(period) {
+  const match = typeof period === 'string' ? period.match(/^(\d+)([DWMY])$/i) : null
+  if (!match) return null
+  const units = { Y: 'tahun', M: 'bulan', W: 'pekan', D: 'hari' }
+  const unit = units[match[2].toUpperCase()]
+  if (!unit) return null
+  const count = parseInt(match[1], 10)
+  return count > 1 ? `${count} ${unit}` : unit
+}
 
 function formatServicePeriod(period) {
-  const unit = typeof period === 'string' ? period.match(/[YMW]$/i)?.[0].toUpperCase() : null
-  const units = { Y: 'tahun', M: 'bulan', W: 'pekan' }
-  return unit && units[unit] ? `/${units[unit]}` : ''
+  const label = servicePeriodParts(period)
+  return label ? `/${label}` : ''
 }
 
 function servicePeriodLabel(period) {
-  const unit = typeof period === 'string' ? period.match(/[YMW]$/i)?.[0].toUpperCase() : null
-  const units = { Y: 'tahun', M: 'bulan', W: 'pekan' }
-  return unit && units[unit] ? units[unit] : ''
+  return servicePeriodParts(period) || ''
 }
 
 function isServiceOrderActive(order) {
@@ -321,7 +329,6 @@ function ClientDashboardPage({ initialPage }) {
   const [topupMethod, setTopupMethod] = useState('')
   const [topupError, setTopupError] = useState('')
   const [isTopupBusy, setIsTopupBusy] = useState(false)
-  const [balancePayPassword, setBalancePayPassword] = useState('')
   const [balancePayError, setBalancePayError] = useState('')
   const [balancePayOpen, setBalancePayOpen] = useState(false)
   const [isBalancePayBusy, setIsBalancePayBusy] = useState(false)
@@ -407,6 +414,17 @@ function ClientDashboardPage({ initialPage }) {
   const [kbError, setKbError] = useState('')
   const [kbLoadAttempt, setKbLoadAttempt] = useState(0)
   const [kbArticleModal, setKbArticleModal] = useState({ status: 'idle', article: null, error: '' })
+  const [storagePage, setStoragePage] = useState({ status: 'idle', url: '', error: '' })
+  const [storagePageRetry, setStoragePageRetry] = useState(0)
+  const [storagePlanOrder, setStoragePlanOrder] = useState(null)
+  const [storageOptions, setStorageOptions] = useState({ status: 'idle', orders: [], error: '' })
+  const [storagePlanBusy, setStoragePlanBusy] = useState(false)
+  const [storagePlanNotice, setStoragePlanNotice] = useState('')
+  const [renewTarget, setRenewTarget] = useState(null)
+  const [renewData, setRenewData] = useState({ status: 'idle', data: null, error: '' })
+  const [renewMonths, setRenewMonths] = useState(null)
+  const [renewBusy, setRenewBusy] = useState(false)
+  const [renewNotice, setRenewNotice] = useState('')
   const [bellOpen, setBellOpen] = useState(false)
   const activeTicketIdRef = useRef(activeTicketId)
   activeTicketIdRef.current = activeTicketId
@@ -829,7 +847,11 @@ function ClientDashboardPage({ initialPage }) {
     setSelectedOrderCategory(product.category_id ?? null)
     setSelectedProductId(product.id)
     setSelectedPeriod(
-      orderDeepLink.billing === 'yearly' ? '1Y' : orderDeepLink.billing === 'monthly' ? '1M' : null,
+      orderDeepLink.billing === 'yearly'
+        ? (product.annual_period || '1Y')
+        : orderDeepLink.billing === 'monthly'
+          ? (product.monthly_period || '1M')
+          : null,
     )
   }, [orderState, orderProducts, orderDeepLink])
 
@@ -904,6 +926,9 @@ function ClientDashboardPage({ initialPage }) {
       if (response.status === 409 && result?.conflict) {
         return { ok: false, conflict: result.conflict }
       }
+      if (response.status === 409 && result?.storage_change) {
+        return { ok: false, storageChange: result.storage_change, error: result?.error || '' }
+      }
       if (!response.ok || !Array.isArray(result?.cart?.items)) {
         throw new Error(result?.error || 'Keranjang tidak dapat diperbarui.')
       }
@@ -932,6 +957,19 @@ function ClientDashboardPage({ initialPage }) {
     }
     if (result.conflict) {
       setPeriodConflict({ ...result.conflict, product })
+      return
+    }
+    if (result.storageChange) {
+      const change = result.storageChange
+      const opened = change.order_id
+        ? openStoragePlanByOrderId(change.order_id, change.order_title, result.error || '')
+        : false
+      if (opened) {
+        setSelectedProductId(null)
+        setSelectedPeriod(null)
+      } else {
+        setCartError(result.error || 'Paket storage ini satu kategori dengan paket yang sudah aktif.')
+      }
     }
   }
 
@@ -1116,6 +1154,25 @@ function ClientDashboardPage({ initialPage }) {
       pct: hasQuota ? Math.min(100, (usedBytes / quotaBytes) * 100) : 0,
     }
   })()
+  // Menu Storage tampil selama client masih punya akses FileBrowser:
+  // order storage aktif MAUPUN order yang expired tapi masih dalam grace
+  // period (anchor = expires_at, fallback canceled_at/created_at — sama
+  // seperti writeFilebrowserStorageSpec; default 720 jam).
+  const hasActiveStoragePackage = serviceOrders.some((order) => {
+    const storage = order?.storage
+    if (!storage || typeof storage !== 'object') return false
+    if (isServiceOrderActive(order)) return true
+    const parseTs = (value) => {
+      if (!value) return null
+      const ts = new Date(String(value).replace(' ', 'T')).getTime()
+      return Number.isFinite(ts) ? ts : null
+    }
+    const anchor = parseTs(order.expires_at) ?? parseTs(order.canceled_at) ?? parseTs(order.created_at)
+    if (anchor === null) return false
+    const graceHours = Number(storage.grace_hours)
+    const graceMs = (Number.isFinite(graceHours) && graceHours > 0 ? graceHours : 720) * 3600 * 1000
+    return anchor + graceMs > Date.now()
+  })
   const kbArticleHtml = useMemo(() => {
     const content = kbArticleModal.article?.content
     if (typeof content !== 'string' || content.trim() === '') return ''
@@ -1138,6 +1195,7 @@ function ClientDashboardPage({ initialPage }) {
     .map((part) => part[0])
     .join('')
     .toUpperCase()
+  const accountEmail = profile?.email || client.email || ''
   const accountCurrency = String(profile?.currency || wallet.currency || 'IDR').toUpperCase()
   const accountCurrencyLabel = accountCurrency === 'IDR' ? 'IDR · Rupiah' : accountCurrency
 
@@ -1181,6 +1239,23 @@ function ClientDashboardPage({ initialPage }) {
       if (!Number.isFinite(expiry) || expiry <= now) continue
       const key = String(order.product_id)
       if (map[key] === undefined || expiry > map[key]) map[key] = expiry
+    }
+    return map
+  })()
+
+  // Peta order storage aktif per source_slug — produk berbeda dalam kategori
+  // yang sama tidak bisa dibeli sebagai order baru (diarahkan ke Ubah Paket).
+  const activeStorageBySource = (() => {
+    const map = {}
+    const now = Date.now()
+    for (const order of serviceOrders) {
+      const source = order.storage?.source_slug
+      if (order.status !== 'active' || !source) continue
+      const expiry = order.expires_at ? new Date(String(order.expires_at).replace(' ', 'T')).getTime() : Infinity
+      if (expiry <= now) continue
+      const quota = Number(order.storage?.quota_bytes || 0)
+      const existing = map[source]
+      if (!existing || quota > Number(existing.storage?.quota_bytes || 0)) map[source] = order
     }
     return map
   })()
@@ -1289,25 +1364,261 @@ function ClientDashboardPage({ initialPage }) {
     }
   }
 
-  const handleOpenStorage = async () => {
-    const tab = window.open('', '_blank')
-    setNotice('')
+  // Muat URL FileBrowser (JWT fresh) setiap kali menu Storage dibuka.
+  // JWT hanya dipakai untuk login awal — session cookie FileBrowser
+  // (SameSite=None) bertahan ~24 jam di dalam iframe.
+  useEffect(() => {
+    if (authState !== 'authenticated' || activePage !== 'storage' || !hasActiveStoragePackage) return undefined
+    let cancelled = false
+    setStoragePage({ status: 'loading', url: '', error: '' })
+    fetch('/api/fossbilling-auth.php?action=storage-url', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+      body: '{}',
+    })
+      .then(async (response) => {
+        const result = await response.json().catch(() => null)
+        if (!response.ok || typeof result?.url !== 'string') {
+          throw new Error(result?.error || 'Storage Area tidak dapat dibuka.')
+        }
+        if (!cancelled) setStoragePage({ status: 'loaded', url: result.url, error: '' })
+      })
+      .catch((error) => {
+        if (!cancelled) setStoragePage({ status: 'error', url: '', error: error.message || 'Storage Area tidak dapat dibuka.' })
+      })
+    return () => { cancelled = true }
+  }, [authState, activePage, hasActiveStoragePackage, csrfToken, storagePageRetry])
+
+  // --- Ubah paket storage (upgrade prorata / downgrade terjadwal) ---
+  const openStoragePlan = (service, notice = '') => {
+    setStoragePlanOrder(service)
+    setStoragePlanNotice(notice)
+    setStorageOptions({ status: 'loading', orders: [], error: '' })
+  }
+
+  const closeStoragePlan = () => {
+    if (storagePlanBusy) return
+    setStoragePlanOrder(null)
+    setStoragePlanNotice('')
+  }
+
+  // Buka popup Ubah Paket dari order_id (mis. hasil konflik cart-add) —
+  // data detail tetap diambil storage-options, jadi objek minimal cukup.
+  const openStoragePlanByOrderId = (orderId, title, notice = '') => {
+    if (!orderId) return false
+    const service = serviceOrders.find((order) => String(order.id) === String(orderId))
+      || { id: String(orderId), title: title || 'Paket storage' }
+    openStoragePlan(service, notice)
+    return true
+  }
+
+  const storagePlanOrderRow = storageOptions.orders.find(
+    (row) => String(row.order_id) === String(storagePlanOrder?.id)
+  )
+
+  const refreshStorageOptions = async () => {
     try {
-      const response = await fetch('/api/fossbilling-auth.php?action=storage-url', {
+      const response = await fetch('/api/fossbilling-auth.php?action=storage-options', { credentials: 'same-origin' })
+      const result = await response.json().catch(() => null)
+      if (!response.ok || !Array.isArray(result?.orders)) {
+        throw new Error(result?.error || 'Opsi paket tidak dapat dimuat.')
+      }
+      setStorageOptions({ status: 'loaded', orders: result.orders, error: '' })
+    } catch (error) {
+      setStorageOptions({ status: 'error', orders: [], error: error.message || 'Opsi paket tidak dapat dimuat.' })
+    }
+  }
+
+  useEffect(() => {
+    if (!storagePlanOrder) return undefined
+    const controller = new AbortController()
+    fetch('/api/fossbilling-auth.php?action=storage-options', { credentials: 'same-origin', signal: controller.signal })
+      .then(async (response) => {
+        const result = await response.json().catch(() => null)
+        if (!response.ok || !Array.isArray(result?.orders)) {
+          throw new Error(result?.error || 'Opsi paket tidak dapat dimuat.')
+        }
+        setStorageOptions({ status: 'loaded', orders: result.orders, error: '' })
+      })
+      .catch((error) => {
+        if (error.name !== 'AbortError') {
+          setStorageOptions({ status: 'error', orders: [], error: error.message || 'Opsi paket tidak dapat dimuat.' })
+        }
+      })
+    return () => controller.abort()
+  }, [storagePlanOrder])
+
+  const postStorageChange = async (action, orderId, targetProductId, extra = {}) => {
+    const response = await fetch(`/api/fossbilling-auth.php?action=${action}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+      body: JSON.stringify({ order_id: String(orderId), target_product_id: String(targetProductId), ...extra }),
+    })
+    const result = await response.json().catch(() => null)
+    if (!response.ok) {
+      const err = new Error(result?.error || 'Perubahan paket tidak dapat diproses.')
+      err.payload = result
+      throw err
+    }
+    return result
+  }
+
+  // Tukar paket (upgrade/downgrade): tagih harga penuh paket tujuan,
+  // langsung buka popup bayar tagihan. Bonus durasi dihitung backend.
+  const handleStorageChange = async (option) => {
+    if (!storagePlanOrderRow || !option?.direction) return
+    setStoragePlanBusy(true)
+    setStoragePlanNotice('')
+    try {
+      const result = await postStorageChange(`storage-${option.direction}`, storagePlanOrderRow.order_id, option.product_id)
+      if (result.applied) {
+        setStoragePlanNotice('Paket berhasil diubah.')
+        await refreshStorageOptions()
+        setServiceLoadAttempt((attempt) => attempt + 1)
+      } else if (result.invoice_id) {
+        await openInvoicePayById(result.invoice_id)
+      }
+    } catch (error) {
+      if (error.payload?.invoice_id) {
+        setStoragePlanNotice(`Masih ada tagihan perubahan paket belum dibayar (ID ${error.payload.invoice_id}).`)
+      } else {
+        setStoragePlanNotice(error.message || 'Perubahan paket tidak dapat diproses.')
+      }
+      await refreshStorageOptions().catch(() => {})
+    } finally {
+      setStoragePlanBusy(false)
+    }
+  }
+
+  // --- Perpanjangan layanan (1/3/6/12 bulan) ---
+  const openRenew = (service) => {
+    setRenewTarget(service)
+    setRenewMonths(null)
+    setRenewNotice('')
+    setRenewData({ status: 'loading', data: null, error: '' })
+  }
+
+  const closeRenew = () => {
+    if (renewBusy) return
+    setRenewTarget(null)
+    setRenewNotice('')
+  }
+
+  useEffect(() => {
+    if (!renewTarget) return undefined
+    const controller = new AbortController()
+    fetch(`/api/fossbilling-auth.php?action=renew-options&order_id=${encodeURIComponent(renewTarget.id)}`, { credentials: 'same-origin', signal: controller.signal })
+      .then(async (response) => {
+        const result = await response.json().catch(() => null)
+        if (!response.ok) {
+          throw new Error(result?.error || 'Opsi perpanjangan tidak dapat dimuat.')
+        }
+        setRenewData({ status: 'loaded', data: result, error: '' })
+      })
+      .catch((error) => {
+        if (error.name !== 'AbortError') {
+          setRenewData({ status: 'error', data: null, error: error.message || 'Opsi perpanjangan tidak dapat dimuat.' })
+        }
+      })
+    return () => controller.abort()
+  }, [renewTarget])
+
+  const handleRenewPay = async () => {
+    if (!renewTarget || !renewMonths) return
+    setRenewBusy(true)
+    setRenewNotice('')
+    try {
+      const response = await fetch('/api/fossbilling-auth.php?action=renew-pay', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-        body: '{}',
+        body: JSON.stringify({ order_id: String(renewTarget.id), months: renewMonths }),
       })
       const result = await response.json().catch(() => null)
-      if (!response.ok || typeof result?.url !== 'string') {
-        throw new Error(result?.error || 'Storage Area tidak dapat dibuka.')
+      if (!response.ok) {
+        const err = new Error(result?.error || 'Perpanjangan tidak dapat diproses.')
+        err.payload = result
+        throw err
       }
-      if (tab) tab.location.href = result.url
-      else window.location.href = result.url
+      if (result.invoice_id) {
+        await openInvoicePayById(result.invoice_id)
+      }
     } catch (error) {
-      if (tab) tab.close()
-      setNotice(error.message)
+      setRenewNotice(error.payload?.invoice_id
+        ? `Masih ada tagihan perpanjangan belum dibayar (ID ${error.payload.invoice_id}).`
+        : (error.message || 'Perpanjangan tidak dapat diproses.'))
+      setRenewData((prev) => ({ ...prev, status: 'loading', data: null, error: '' }))
+      fetch(`/api/fossbilling-auth.php?action=renew-options&order_id=${encodeURIComponent(renewTarget.id)}`, { credentials: 'same-origin' })
+        .then(async (response) => {
+          const result = await response.json().catch(() => null)
+          if (!response.ok) throw new Error(result?.error || 'Opsi perpanjangan tidak dapat dimuat.')
+          setRenewData({ status: 'loaded', data: result, error: '' })
+        })
+        .catch((reloadError) => setRenewData({ status: 'error', data: null, error: reloadError.message }))
+    } finally {
+      setRenewBusy(false)
+    }
+  }
+
+  const handleRenewCancel = async () => {
+    if (!renewTarget || !renewData.data?.pending?.invoice_id) return
+    const confirmed = window.confirm('Batalkan tagihan perpanjangan yang belum dibayar?')
+    if (!confirmed) return
+    setRenewBusy(true)
+    setRenewNotice('')
+    try {
+      const response = await fetch('/api/fossbilling-auth.php?action=storage-change-cancel', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+        body: JSON.stringify({ order_id: String(renewTarget.id), kind: 'renewal' }),
+      })
+      const result = await response.json().catch(() => null)
+      if (!response.ok || result?.result !== true) {
+        throw new Error(result?.error || 'Pembatalan tidak dapat diproses.')
+      }
+      setRenewNotice('Tagihan perpanjangan dibatalkan.')
+      setRenewData({ status: 'loading', data: null, error: '' })
+      const reload = await fetch(`/api/fossbilling-auth.php?action=renew-options&order_id=${encodeURIComponent(renewTarget.id)}`, { credentials: 'same-origin' })
+      const reloadResult = await reload.json().catch(() => null)
+      if (reload.ok) {
+        setRenewData({ status: 'loaded', data: reloadResult, error: '' })
+      }
+    } catch (error) {
+      setRenewNotice(error.message || 'Pembatalan tidak dapat diproses.')
+    } finally {
+      setRenewBusy(false)
+    }
+  }
+
+  const handleStorageChangeCancel = async (kind) => {
+    if (!storagePlanOrderRow) return
+    const confirmed = window.confirm(kind === 'upgrade'
+      ? 'Batalkan tagihan perubahan paket yang belum dibayar?'
+      : 'Batalkan downgrade terjadwal? Paket kembali ke kondisi semula.')
+    if (!confirmed) return
+    setStoragePlanBusy(true)
+    setStoragePlanNotice('')
+    try {
+      const response = await fetch('/api/fossbilling-auth.php?action=storage-change-cancel', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+        body: JSON.stringify({ order_id: String(storagePlanOrderRow.order_id), kind }),
+      })
+      const result = await response.json().catch(() => null)
+      if (!response.ok || result?.result !== true) {
+        throw new Error(result?.error || 'Pembatalan tidak dapat diproses.')
+      }
+      setStoragePlanNotice('Perubahan paket dibatalkan.')
+      await refreshStorageOptions()
+      setServiceLoadAttempt((attempt) => attempt + 1)
+    } catch (error) {
+      setStoragePlanNotice(error.message || 'Pembatalan tidak dapat diproses.')
+    } finally {
+      setStoragePlanBusy(false)
     }
   }
 
@@ -1555,6 +1866,10 @@ function ClientDashboardPage({ initialPage }) {
         return
       }
       if (!response.ok || typeof result?.payment?.payment_id !== 'string') {
+        const change = result?.storage_change
+        if (change?.order_id) {
+          openStoragePlanByOrderId(change.order_id, change.order_title, result?.error || '')
+        }
         throw new Error(result?.error || 'Checkout gagal diproses.')
       }
       setPaymentResult(result)
@@ -1586,6 +1901,10 @@ function ClientDashboardPage({ initialPage }) {
       })
       const result = await response.json().catch(() => null)
       if (!response.ok || result?.result !== true) {
+        const change = result?.storage_change
+        if (change?.order_id) {
+          openStoragePlanByOrderId(change.order_id, change.order_title, result?.error || '')
+        }
         throw new Error(result?.error || 'Checkout dengan saldo gagal diproses.')
       }
       setCheckoutBalanceOpen(false)
@@ -1642,10 +1961,6 @@ function ClientDashboardPage({ initialPage }) {
 
   const handlePayWithBalance = async () => {
     if (!invoicePayModal || !balancePayOpen) return
-    if (!balancePayPassword) {
-      setBalancePayError('Masukkan password akun untuk konfirmasi.')
-      return
-    }
     setIsBalancePayBusy(true)
     setBalancePayError('')
     try {
@@ -1653,7 +1968,7 @@ function ClientDashboardPage({ initialPage }) {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-        body: JSON.stringify({ invoice_id: String(invoicePayModal.id), password: balancePayPassword }),
+        body: JSON.stringify({ invoice_id: String(invoicePayModal.id) }),
       })
       const result = await response.json().catch(() => null)
       if (!response.ok || result?.result !== true) {
@@ -1663,7 +1978,6 @@ function ClientDashboardPage({ initialPage }) {
       setBalancePayOpen(false)
       setInvoicePayMethod('')
       setInvoicePayError('')
-      setBalancePayPassword('')
       setBalancePayError('')
       setNotice(`Tagihan ${invoicePayModal.number || `#${invoicePayModal.id}`} berhasil dibayar dengan saldo.`)
       setWalletLoadAttempt((attempt) => attempt + 1)
@@ -1698,6 +2012,26 @@ function ClientDashboardPage({ initialPage }) {
     setInvoicePayModal(invoice)
     setInvoicePayMethod('')
     setInvoicePayError('')
+  }
+
+  // Buka popup bayar tagihan langsung dari popup ubah paket storage.
+  const openInvoicePayById = async (invoiceId) => {
+    if (!invoiceId || isCheckingInvoicePayment) return
+    setStoragePlanNotice('')
+    try {
+      const response = await fetch(`/api/fossbilling-auth.php?action=invoice&id=${encodeURIComponent(invoiceId)}`, { credentials: 'same-origin' })
+      const result = await response.json().catch(() => null)
+      if (!response.ok || !result?.invoice) {
+        throw new Error(result?.error || 'Tagihan tidak dapat dimuat.')
+      }
+      setStoragePlanOrder(null)
+      setRenewTarget(null)
+      setRenewNotice('')
+      await handleOpenInvoicePay(result.invoice)
+    } catch (error) {
+      setStoragePlanNotice(error.message || 'Tagihan tidak dapat dimuat.')
+      setRenewNotice(error.message || 'Tagihan tidak dapat dimuat.')
+    }
   }
 
   const handlePayInvoice = async () => {
@@ -1960,8 +2294,8 @@ function ClientDashboardPage({ initialPage }) {
               {orderProducts.filter((product) => (orderCategory === null || product.category_id === orderCategory) && (selectedProductId === null || product.id === selectedProductId)).map((product) => {
                 const isSelected = selectedProductId === product.id
                 const periods = [
-                  { id: '1M', label: 'Bulanan', price: product.monthly_price, unit: 'bulan' },
-                  { id: '1Y', label: 'Tahunan', price: product.annual_price, unit: 'tahun' },
+                  { id: product.monthly_period || '1M', label: 'Bulanan', price: product.monthly_price, unit: 'bulan' },
+                  { id: product.annual_period || '1Y', label: 'Tahunan', price: product.annual_price, unit: 'tahun' },
                 ]
                 const productExpiry = activeProductExpiry[String(product.id)]
                 const expiryLabel = productExpiry
@@ -1997,6 +2331,15 @@ function ClientDashboardPage({ initialPage }) {
                         Produk ini masih aktif hingga <strong>{expiryLabel}</strong>. Pembelian ini akan menambah durasi masa aktif produk yang sama, bukan membuat produk baru.
                       </p>
                     )}
+                    {(() => {
+                      const conflictOrder = product.storage_source ? activeStorageBySource[product.storage_source] : null
+                      if (!conflictOrder || String(conflictOrder.product_id) === String(product.id)) return null
+                      return (
+                        <p className="dashboard-product-renew-note">
+                          Satu kategori dengan paket aktif <strong>{conflictOrder.title}</strong>. Melanjutkan akan membuka menu Ubah Paket (upgrade/downgrade), bukan membuat order baru.
+                        </p>
+                      )
+                    })()}
                     <div className="dashboard-period-options" role="radiogroup" aria-label="Periode berlangganan">
                       {periods.map((period) => (
                         <button type="button" role="radio" aria-checked={selectedPeriod === period.id} className={`dashboard-period-option${selectedPeriod === period.id ? ' is-active' : ''}`} key={period.id} onClick={() => setSelectedPeriod(period.id)}>
@@ -2298,13 +2641,18 @@ function ClientDashboardPage({ initialPage }) {
               </div>
               <div className="dashboard-invoice-detail-actions">
                 {!svcCancelledStatuses.includes(svcStatus) && svcStatus !== 'suspended' && (
-                  <button type="button" className="dashboard-outline-action" onClick={() => openPage('orders')}>
+                  <button type="button" className="dashboard-outline-action" onClick={() => openRenew(svc)}>
                     <RefreshCw size={15} /> Perpanjang
                   </button>
                 )}
                 {svc.unpaid_invoice_id && (
                   <button type="button" className="dashboard-outline-action" onClick={() => openPage('invoices')}>
                     <FileText size={15} /> Lihat Tagihan
+                  </button>
+                )}
+                {svc.storage?.group && (
+                  <button type="button" className="dashboard-outline-action" onClick={() => openStoragePlan(svc)}>
+                    <RefreshCw size={15} /> Ubah Paket
                   </button>
                 )}
                 <button
@@ -3066,6 +3414,38 @@ function ClientDashboardPage({ initialPage }) {
       )
     }
 
+    if (activePage === 'storage') {
+      return (
+        <section className="dashboard-page-panel dashboard-storage-page">
+          <div className="dashboard-page-heading">
+            <div>
+              <span className="dashboard-section-kicker">PENYIMPANAN</span>
+              <h2>Storage</h2>
+              <p>Akses dan kelola file di penyimpanan pribadimu.</p>
+            </div>
+          </div>
+          {!hasActiveStoragePackage ? (
+            <div className="dashboard-empty-state">
+              <span><HardDrive size={22} /></span>
+              <strong>Tidak ada paket storage aktif</strong>
+              <p>Aktifkan paket storage untuk mengakses file manager.</p>
+              <button className="dashboard-outline-action" type="button" onClick={() => openPage('orders')}>Lihat produk</button>
+            </div>
+          ) : storagePage.status === 'loading' && <p className="dashboard-table-empty">Membuka penyimpanan…</p>}
+          {!hasActiveStoragePackage ? null : storagePage.status === 'error' && (
+            <div className="dashboard-empty-state">
+              <span><HardDrive size={22} /></span>
+              <strong>{storagePage.error}</strong>
+              <button className="dashboard-profile-retry" type="button" onClick={() => setStoragePageRetry((attempt) => attempt + 1)}>Coba lagi</button>
+            </div>
+          )}
+          {hasActiveStoragePackage && storagePage.status === 'loaded' && (
+            <iframe className="dashboard-storage-page-frame" src={storagePage.url} title="Storage Area" />
+          )}
+        </section>
+      )
+    }
+
     return null
   }
 
@@ -3090,7 +3470,9 @@ function ClientDashboardPage({ initialPage }) {
         </a>
         <p className="dashboard-nav-label">MENU UTAMA</p>
         <nav className="dashboard-nav">
-          {dashboardMenuItems.map(({ id, label, icon: Icon }) => (
+          {dashboardMenuItems
+            .filter((item) => item.id !== 'storage' || hasActiveStoragePackage)
+            .map(({ id, label, icon: Icon }) => (
             <button
               className={`dashboard-nav-link ${activePage === id ? 'dashboard-nav-active' : ''}`}
               type="button"
@@ -3134,8 +3516,14 @@ function ClientDashboardPage({ initialPage }) {
             <Search size={16} />
             <input
               ref={searchInputRef}
+              type="search"
+              name="dashboard-search"
               aria-label="Cari"
               placeholder="Cari layanan, tagihan..."
+              autoComplete="off"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-form-type="other"
               value={searchQuery}
               onFocus={() => setSearchOpen(true)}
               onChange={(event) => {
@@ -3379,7 +3767,7 @@ function ClientDashboardPage({ initialPage }) {
                       <div className="dashboard-service-footer">
                         <span>Order <strong>#{service.id}</strong></span>
                         <div className="dashboard-service-actions">
-                          {service.storage?.group && <button type="button" onClick={(event) => { event.stopPropagation(); handleOpenStorage() }}>Storage</button>}
+                          {service.storage?.group && <button type="button" onClick={(event) => { event.stopPropagation(); openPage('storage') }}>Storage</button>}
                           <button type="button" onClick={(event) => { event.stopPropagation(); openPage('services') }}>Kelola <ArrowRight size={14} /></button>
                         </div>
                       </div>
@@ -3479,6 +3867,140 @@ function ClientDashboardPage({ initialPage }) {
                   <iframe className="dashboard-email-frame dashboard-email-frame-large" sandbox="allow-same-origin allow-popups" srcDoc={emailDetail.data.content_html} title={emailDetail.data.subject || 'Isi email'} />
                 ) : (
                   <div className="dashboard-email-text"><pre>{emailDetail.data.content_text || 'Tidak ada isi email.'}</pre></div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        {storagePlanOrder && (
+          <div className="dashboard-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeStoragePlan() }}>
+            <div className="dashboard-modal dashboard-modal-wide" role="dialog" aria-modal="true" aria-labelledby="storage-plan-title" onKeyDown={(event) => { if (event.key === 'Escape') closeStoragePlan() }}>
+              <div className="dashboard-modal-header">
+                <h3 id="storage-plan-title">Ubah Paket — {storagePlanOrder.title}</h3>
+                <button type="button" onClick={closeStoragePlan} aria-label="Tutup" disabled={storagePlanBusy}><X size={18} /></button>
+              </div>
+              <div className="dashboard-modal-body">
+                {storagePlanNotice && <p className="dashboard-checkout-error" role="status">{storagePlanNotice}</p>}
+                {storageOptions.status === 'loading' && <p className="dashboard-table-empty">Memuat opsi paket…</p>}
+                {storageOptions.status === 'error' && <p className="dashboard-table-empty">{storageOptions.error}</p>}
+                {storageOptions.status === 'loaded' && !storagePlanOrderRow && (
+                  <p className="dashboard-table-empty">Paket ini tidak termasuk produk storage yang dapat diubah.</p>
+                )}
+                {storagePlanOrderRow && (
+                  <>
+                    <div className="dashboard-invoice-meta-row">
+                      <span>Paket saat ini</span>
+                      <strong>{storagePlanOrderRow.title} — {storagePlanOrderRow.quota}</strong>
+                    </div>
+                    {storagePlanOrderRow.pending_upgrade && (
+                      <div className="dashboard-invoice-meta-row">
+                        <span>Perubahan paket menunggu pembayaran</span>
+                        <strong>
+                          Tagihan #{storagePlanOrderRow.pending_upgrade.invoice_id}
+                          {' · '}
+                          <button type="button" className="dashboard-text-action" disabled={isCheckingInvoicePayment} onClick={() => openInvoicePayById(storagePlanOrderRow.pending_upgrade.invoice_id)}>Bayar</button>
+                          {' · '}
+                          <button type="button" className="dashboard-text-action" disabled={storagePlanBusy} onClick={() => handleStorageChangeCancel('upgrade')}>Batalkan</button>
+                        </strong>
+                      </div>
+                    )}
+                    {storagePlanOrderRow.pending_downgrade && (
+                      <div className="dashboard-invoice-meta-row">
+                        <span>Downgrade terjadwal</span>
+                        <strong>
+                          Berlaku {storagePlanOrderRow.pending_downgrade.effective_at
+                            ? new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }).format(new Date(String(storagePlanOrderRow.pending_downgrade.effective_at).replace(' ', 'T')))
+                            : '-'}
+                          {' · '}
+                          <button type="button" className="dashboard-text-action" disabled={storagePlanBusy} onClick={() => handleStorageChangeCancel('downgrade')}>Batalkan</button>
+                        </strong>
+                      </div>
+                    )}
+                    <div className="dashboard-checkout-items dashboard-storage-plan-options" style={{ listStyle: 'none', padding: 0, margin: '12px 0' }}>
+                      {storagePlanOrderRow.options.length === 0 && (
+                        <li><span>Tidak ada paket lain yang tersedia.</span></li>
+                      )}
+                      {storagePlanOrderRow.options.map((option) => (
+                        <li key={option.product_id} className="dashboard-storage-plan-option">
+                          <div className="dashboard-storage-plan-option-head">
+                            <strong>{option.direction === 'upgrade' ? 'Upgrade' : 'Downgrade'} ke {option.title}</strong>
+                            <small>{option.quota}</small>
+                          </div>
+                          <div className="dashboard-storage-plan-choices">
+                            <button type="button" disabled={storagePlanBusy || Boolean(storagePlanOrderRow.pending_upgrade)} onClick={() => handleStorageChange(option)}>
+                              <span>{option.direction === 'upgrade' ? 'Upgrade' : 'Downgrade'}</span>
+                              <small>{option.period_price != null ? formatFullPrice(Number(option.period_price), 'IDR') : ''}</small>
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </div>
+                    {storagePlanOrderRow.pending_upgrade && (
+                      <p className="dashboard-table-empty">Selesaikan atau batalkan tagihan perubahan paket yang menunggu sebelum mengubah paket lagi.</p>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        {renewTarget && (
+          <div className="dashboard-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeRenew() }}>
+            <div className="dashboard-modal" role="dialog" aria-modal="true" aria-labelledby="renew-title" onKeyDown={(event) => { if (event.key === 'Escape') closeRenew() }}>
+              <div className="dashboard-modal-header">
+                <h3 id="renew-title">Perpanjang — {renewTarget.title}</h3>
+                <button type="button" onClick={closeRenew} aria-label="Tutup" disabled={renewBusy}><X size={18} /></button>
+              </div>
+              <div className="dashboard-modal-body">
+                {renewNotice && <p className="dashboard-checkout-error" role="status">{renewNotice}</p>}
+                {renewData.status === 'loading' && <p className="dashboard-table-empty">Memuat opsi perpanjangan…</p>}
+                {renewData.status === 'error' && <p className="dashboard-table-empty">{renewData.error}</p>}
+                {renewData.status === 'loaded' && renewData.data && (
+                  <>
+                    {renewData.data.pending && (
+                      <div className="dashboard-invoice-meta-row">
+                        <span>Perpanjangan menunggu pembayaran</span>
+                        <strong>
+                          Tagihan #{renewData.data.pending.invoice_id}
+                          {' · '}
+                          <button type="button" className="dashboard-text-action" disabled={isCheckingInvoicePayment} onClick={() => openInvoicePayById(renewData.data.pending.invoice_id)}>Bayar</button>
+                          {' · '}
+                          <button type="button" className="dashboard-text-action" disabled={renewBusy} onClick={handleRenewCancel}>Batalkan</button>
+                        </strong>
+                      </div>
+                    )}
+                    <div className="dashboard-checkout-items dashboard-storage-plan-options" style={{ listStyle: 'none', padding: 0, margin: '12px 0' }}>
+                      {renewData.data.options.map((option) => (
+                        <li key={option.months}>
+                          <button
+                            type="button"
+                            className="dashboard-outline-action"
+                            style={{ width: '100%', justifyContent: 'space-between' }}
+                            disabled={renewBusy || Boolean(renewData.data.pending)}
+                            onClick={() => setRenewMonths(option.months)}
+                          >
+                            <span>{option.months} bulan</span>
+                            <span>{formatFullPrice(option.price, 'IDR')}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </div>
+                    {renewMonths && (() => {
+                      const selected = renewData.data.options.find((option) => option.months === renewMonths)
+                      return selected ? (
+                        <div className="dashboard-invoice-meta-row">
+                          <span>Total perpanjangan {selected.months} bulan</span>
+                          <strong>{formatFullPrice(selected.price, 'IDR')}</strong>
+                        </div>
+                      ) : null
+                    })()}
+                    <div className="dashboard-modal-actions">
+                      <button type="button" className="dashboard-outline-action" onClick={closeRenew} disabled={renewBusy}>Tutup</button>
+                      <button type="button" className="dashboard-primary-action" onClick={handleRenewPay} disabled={renewBusy || !renewMonths || Boolean(renewData.data.pending)}>
+                        {renewBusy ? 'Memproses…' : 'Bayar'}
+                      </button>
+                    </div>
+                  </>
                 )}
               </div>
             </div>
@@ -3616,7 +4138,7 @@ function ClientDashboardPage({ initialPage }) {
                               <img src={QRIS_LOGO_URL} alt="" loading="lazy" referrerPolicy="no-referrer" />
                               <span>QRIS</span>
                             </button>
-                            <button type="button" className="dashboard-bank-option dashboard-bank-balance" aria-label="Bayar dengan saldo" title="Bayar dengan saldo" onClick={() => { setBalancePayPassword(''); setBalancePayError(''); setBalancePayOpen(true) }}>
+                            <button type="button" className="dashboard-bank-option dashboard-bank-balance" aria-label="Bayar dengan saldo" title="Bayar dengan saldo" onClick={() => { setBalancePayError(''); setBalancePayOpen(true) }}>
                               <Wallet size={22} />
                               <span>Saldo</span>
                             </button>
@@ -3657,21 +4179,11 @@ function ClientDashboardPage({ initialPage }) {
                 <p className="dashboard-powered-by">
                   Saldo tersedia: <strong>{wallet.status === 'loaded' ? formatFullPrice(wallet.balance, wallet.currency) : 'Memuat…'}</strong>
                 </p>
-                <label className="dashboard-profile-field dashboard-profile-field-wide">
-                  <span>Password akun <b>*</b></span>
-                  <input
-                    type="password"
-                    autoComplete="current-password"
-                    placeholder="Konfirmasi password"
-                    value={balancePayPassword}
-                    onChange={(event) => { setBalancePayPassword(event.target.value); setBalancePayError('') }}
-                  />
-                </label>
                 {balancePayError && <p className="dashboard-checkout-error" role="alert">{balancePayError}</p>}
               </div>
               <div className="dashboard-modal-footer">
                 <button className="dashboard-outline-action" type="button" disabled={isBalancePayBusy} onClick={() => { setBalancePayOpen(false); setBalancePayError('') }}>Batal</button>
-                <button className="dashboard-primary-action" type="button" disabled={isBalancePayBusy || !balancePayPassword || wallet.status !== 'loaded'} onClick={handlePayWithBalance}>
+                <button className="dashboard-primary-action" type="button" disabled={isBalancePayBusy || wallet.status !== 'loaded'} onClick={handlePayWithBalance}>
                   {isBalancePayBusy ? 'Memproses...' : <><Wallet size={15} /> Bayar dengan saldo</>}
                 </button>
               </div>
@@ -3696,9 +4208,21 @@ function ClientDashboardPage({ initialPage }) {
                 <p className="dashboard-powered-by">
                   Saldo tersedia: <strong>{wallet.status === 'loaded' ? formatFullPrice(wallet.balance, wallet.currency) : 'Memuat…'}</strong>
                 </p>
+                <input
+                  className="dashboard-autofill-username"
+                  type="email"
+                  name="username"
+                  autoComplete="username"
+                  value={accountEmail}
+                  readOnly
+                  tabIndex={-1}
+                  aria-hidden="true"
+                />
                 <label className="dashboard-profile-field dashboard-profile-field-wide">
                   <span>Password akun <b>*</b></span>
                   <input
+                    id="checkout-balance-password"
+                    name="password"
                     type="password"
                     autoComplete="current-password"
                     placeholder="Konfirmasi password"

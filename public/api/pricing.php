@@ -149,6 +149,14 @@ if (!preg_match('/^[A-Z]{3}$/', $currency)) {
     failPricing('PRICING_CURRENCY must be a three-letter uppercase currency code.');
 }
 
+$requestedCurrency = strtoupper(trim((string) ($_GET['currency'] ?? '')));
+if ($requestedCurrency !== '' && !preg_match('/^[A-Z]{3}$/', $requestedCurrency)) {
+    respond(['error' => 'Invalid currency code.'], 400);
+}
+if ($requestedCurrency === '') {
+    $requestedCurrency = $currency;
+}
+
 $adminToken = null;
 if (($_GET['scope'] ?? '') === 'dashboard') {
     session_start(['read_and_close' => true, 'use_strict_mode' => 1]);
@@ -162,7 +170,9 @@ if (($_GET['scope'] ?? '') === 'dashboard') {
     }
 }
 
-$productPresentation = [];
+$productPresentation = [
+    'creative-110-gb' => ['recommended' => true],
+];
 $products = [];
 $page = 1;
 $pages = null;
@@ -192,6 +202,21 @@ try {
     error_log('Pricing API: unable to load product categories: ' . $exception->getMessage());
 }
 
+$conversionRate = 1.0;
+if ($requestedCurrency !== $currency) {
+    try {
+        $target = fetchJson($baseUrl . '/api/guest/currency/get?' . http_build_query(['code' => $requestedCurrency]));
+        $rate = $target['conversion_rate'] ?? null;
+        if (!is_numeric($rate) || (float) $rate <= 0) {
+            throw new RuntimeException('FossBilling returned an invalid conversion rate.');
+        }
+        $conversionRate = (float) $rate;
+        $currency = $requestedCurrency;
+    } catch (Throwable $exception) {
+        error_log('Pricing API: unable to convert to ' . $requestedCurrency . ': ' . $exception->getMessage());
+    }
+}
+
 $plans = [];
 foreach ($products as $product) {
     if (($product['status'] ?? null) === 'disabled') {
@@ -216,8 +241,19 @@ foreach ($products as $product) {
         continue;
     }
 
-    $monthly = $pricing['1M'] ?? null;
-    $annual = $pricing['1Y'] ?? null;
+    // Periode pendek katalog: '1M' (bulan kalender) atau '30D' (tepat 30 hari,
+    // dipakai produk storage sejak migrasi FOSSBilling). Pilih yang enabled —
+    // produk bisa punya kedua key dengan salah satu nonaktif.
+    $monthlyPeriod = null;
+    foreach (['1M', '30D'] as $candidate) {
+        if (isset($pricing[$candidate]) && is_array($pricing[$candidate]) && ($pricing[$candidate]['enabled'] ?? false) === true) {
+            $monthlyPeriod = $candidate;
+            break;
+        }
+    }
+    $annualPeriod = isset($pricing['1Y']) && is_array($pricing['1Y']) ? '1Y' : null;
+    $monthly = $monthlyPeriod !== null ? $pricing[$monthlyPeriod] : null;
+    $annual = $annualPeriod !== null ? $pricing[$annualPeriod] : null;
     if (
         !is_array($monthly)
         || ($monthly['enabled'] ?? false) !== true
@@ -233,6 +269,11 @@ foreach ($products as $product) {
         continue;
     }
 
+    if ($conversionRate !== 1.0) {
+        $monthlyPrice = round($monthlyPrice * $conversionRate, 2);
+        $annualPrice = round($annualPrice * $conversionRate, 2);
+    }
+
     $details = $productPresentation[$slug] ?? [];
     $plan = [
         'id' => (string) $id,
@@ -240,9 +281,12 @@ foreach ($products as $product) {
         'category_id' => is_int($categoryId) || is_string($categoryId) ? (string) $categoryId : null,
         'monthly_price' => $monthlyPrice,
         'annual_price' => $annualPrice,
+        'monthly_period' => $monthlyPeriod,
+        'annual_period' => $annualPeriod,
         'description' => is_string($product['description'] ?? null) ? $product['description'] : '',
         'features' => $details['features'] ?? [],
         'featured' => $details['featured'] ?? false,
+        'recommended' => $details['recommended'] ?? false,
     ];
 
     $configuredStorage = is_array($product['config'] ?? null) ? ($product['config']['storage'] ?? null) : null;
@@ -250,6 +294,10 @@ foreach ($products as $product) {
         $plan['storage'] = substr(trim($configuredStorage), 0, 50);
     } elseif (is_string($details['storage'] ?? null) && $details['storage'] !== '') {
         $plan['storage'] = $details['storage'];
+    }
+    $configuredSource = is_array($product['config'] ?? null) ? ($product['config']['storage_source'] ?? null) : null;
+    if (is_string($configuredSource) && trim($configuredSource) !== '') {
+        $plan['storage_source'] = trim($configuredSource);
     }
     if (is_int($details['users'] ?? null) && $details['users'] > 0) {
         $plan['users'] = $details['users'];
